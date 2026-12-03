@@ -276,6 +276,57 @@ pub fn health(hp: u32, max_hp: NonZeroU32, status: &str, report_exact_hp: bool) 
     Health { secret, shared }
 }
 
+/// Append the text of `health(...).secret` (if `secret`) or `.shared`.
+pub(crate) fn push_health(
+    out: &mut String,
+    hp: u32,
+    max_hp: NonZeroU32,
+    status: &str,
+    report_exact_hp: bool,
+    secret: bool,
+) {
+    if hp == 0 {
+        out.push_str("0 fnt");
+        return;
+    }
+    let max_hp = max_hp.get();
+    if secret || report_exact_hp {
+        push_decimal(out, u64::from(hp));
+        out.push('/');
+        push_decimal(out, u64::from(max_hp));
+    } else {
+        let percent = (100 * u64::from(hp) / u64::from(max_hp)).max(1);
+        push_decimal(out, percent);
+        out.push_str("/100");
+        out.push_str(match percent {
+            20 if u64::from(hp) * 5 > u64::from(max_hp) => "y",
+            20 => "r",
+            50 if u64::from(hp) * 2 > u64::from(max_hp) => "g",
+            50 => "y",
+            _ => "",
+        });
+    }
+    if !status.is_empty() {
+        out.push(' ');
+        out.push_str(status);
+    }
+}
+
+pub(crate) fn push_decimal(out: &mut String, mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // Only ASCII digits were written.
+    out.push_str(std::str::from_utf8(&digits[start..]).unwrap());
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
@@ -350,5 +401,33 @@ impl Boosts {
         let next = old.saturating_add(amount).clamp(-6, 6);
         self.0[stat as usize] = next;
         next - old
+    }
+}
+
+#[cfg(test)]
+mod health_text_tests {
+    use super::*;
+
+    #[test]
+    fn appended_health_matches_formatted_health() {
+        for max in [1u32, 2, 3, 7, 50, 99, 100, 101, 157, 341, 999, 1000, 70000] {
+            for hp in (0..=max)
+                .step_by((max as usize / 97).max(1))
+                .chain([max, max / 2, max / 5])
+            {
+                for status in ["", "par", "tox", "fnt"] {
+                    for exact in [false, true] {
+                        let max_hp = NonZeroU32::new(max).unwrap();
+                        let expected = health(hp, max_hp, status, exact);
+                        for (secret, text) in [(true, &expected.secret), (false, &expected.shared)]
+                        {
+                            let mut out = String::from("x");
+                            push_health(&mut out, hp, max_hp, status, exact, secret);
+                            assert_eq!(&out[1..], text, "{hp}/{max} {status} {exact}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

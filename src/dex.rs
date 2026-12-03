@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-type Table<T> = HashMap<String, T>;
+type Table<T> = HashMap<String, T, crate::hash::FastBuildHasher>;
 
 pub static DEX: LazyLock<Dex> = LazyLock::new(|| {
     let mut dex: Dex = serde_json::from_str(include_str!("../data/champions.json"))

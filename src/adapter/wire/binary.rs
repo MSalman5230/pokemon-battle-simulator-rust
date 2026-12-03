@@ -25,11 +25,7 @@ use serde::{
     ser::{self, Impossible},
 };
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    fmt::Display,
-    hash::{BuildHasherDefault, Hasher},
-};
+use std::{collections::HashMap, fmt::Display};
 
 pub(super) const TERMINAL: u8 = b'#';
 pub(super) const CONTINUATION: u8 = b']';
@@ -59,39 +55,11 @@ impl From<Error> for serde_json::Error {
     }
 }
 
-/// Word-at-a-time multiplicative hashing for short identifier strings.
-#[derive(Default)]
-pub(super) struct FastHasher(u64);
-
-impl Hasher for FastHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        const K: u64 = 0xf135_7aea_2e62_a9c5;
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            let word = u64::from_le_bytes(*chunk);
-            self.0 = (self.0.rotate_left(26) ^ word).wrapping_mul(K);
-        }
-        if !rest.is_empty() {
-            let mut word = [0; 8];
-            word[..rest.len()].copy_from_slice(rest);
-            self.0 = (self.0.rotate_left(26) ^ u64::from_le_bytes(word)).wrapping_mul(K);
-        }
-    }
-
-    fn write_u8(&mut self, byte: u8) {
-        self.0 = (self.0.rotate_left(26) ^ u64::from(byte)).wrapping_mul(0xf135_7aea_2e62_a9c5);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
-    }
-}
-
 const RECENT: usize = 256;
 
 /// The strings already defined in one game's stream.
 pub(super) struct Interner {
-    ids: HashMap<Box<str>, u32, BuildHasherDefault<FastHasher>>,
+    ids: HashMap<Box<str>, u32, crate::hash::FastBuildHasher>,
     strings: Vec<Box<str>>,
     // Most observed strings are borrowed from long-lived battle or dex data.
     // Cache IDs by address, and confirm every hit by comparing the text.

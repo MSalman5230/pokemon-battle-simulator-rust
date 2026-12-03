@@ -25,6 +25,24 @@ pub(super) struct Position {
 
 pub(super) struct Ident<'a>(Position, &'a str);
 
+impl Ident<'_> {
+    /// The same text as `Display`, without the formatting machinery.
+    pub(super) fn text(self) -> String {
+        let mut out = String::with_capacity(6 + self.1.len());
+        self.push_to(&mut out);
+        out
+    }
+
+    /// Append the same text as `Display`.
+    pub(super) fn push_to(self, out: &mut String) {
+        let Self(position, name) = self;
+        out.push_str(position.player.id());
+        out.push(char::from(b'a' + position.slot as u8));
+        out.push_str(": ");
+        out.push_str(name);
+    }
+}
+
 impl fmt::Display for Ident<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(position, name) = *self;
@@ -567,28 +585,35 @@ impl Battle {
         details: bool,
         suffix: &str,
     ) {
-        let mon = self.mon(target);
-        let condition = health(
-            mon.hp,
-            mon.max_hp,
-            mon.status.id(),
-            self.format.report_exact_hp,
-        );
-        let mut head = match ident {
-            Some(ident) => format!("|{event}|{ident}|"),
-            None => format!("|{event}|{}|", self.ident(target)),
-        };
+        // Appending avoids the formatting machinery on this frequent line.
+        let mut head = String::with_capacity(64);
+        head.push('|');
+        head.push_str(event);
+        head.push('|');
+        match ident {
+            Some(ident) => head.push_str(ident),
+            None => self.ident(target).push_to(&mut head),
+        }
+        head.push('|');
         if details {
             head.push_str(&self.displayed_details(target));
             head.push('|');
         }
+        let mon = self.mon(target);
+        let (hp, max_hp, status) = (mon.hp, mon.max_hp, mon.status.id());
+        let exact = self.format.report_exact_hp;
+        let mut public = String::with_capacity(head.len() + 16 + suffix.len());
+        public.push_str(&head);
+        crate::mechanics::push_health(&mut public, hp, max_hp, status, exact, false);
+        public.push_str(suffix);
+        let start = head.len();
+        let mut secret = head;
+        crate::mechanics::push_health(&mut secret, hp, max_hp, status, exact, true);
+        let end = secret.len();
+        secret.push_str(suffix);
         self.log.push(LogLine {
-            public: format!("{head}{}{suffix}", condition.shared),
-            secret: Some((
-                target.player,
-                format!("{head}{}{suffix}", condition.secret),
-                head.len()..head.len() + condition.secret.len(),
-            )),
+            public,
+            secret: Some((target.player, secret, start..end)),
         });
     }
 
@@ -4739,7 +4764,7 @@ impl Battle {
                 mon.converted_move_type(base)
             }
         };
-        let source_name = self.ident(source).to_string();
+        let source_name = self.ident(source).text();
         let darts = move_data.name == "Dragon Darts";
         let curse = move_data.name == "Curse";
         let base_target = move_base_target(move_data, source, loc);
@@ -4968,7 +4993,7 @@ impl Battle {
         }
         let source_name = if z_powered {
             self.spend_z_move(source);
-            self.ident(source).to_string()
+            self.ident(source).text()
         } else {
             source_name
         };
@@ -5162,9 +5187,14 @@ impl Battle {
             || "null".into(),
             |pos| {
                 if self.mon(pos).fainted {
-                    format!("{}: {}", pos.player.id(), self.mon(pos).name)
+                    let name = &self.mon(pos).name;
+                    let mut text = String::with_capacity(4 + name.len());
+                    text.push_str(pos.player.id());
+                    text.push_str(": ");
+                    text.push_str(name);
+                    text
                 } else {
-                    self.ident(pos).to_string()
+                    self.ident(pos).text()
                 }
             },
         );
@@ -5211,10 +5241,25 @@ impl Battle {
             } else {
                 called_from
             };
-            self.add(format!(
-                "|move|{source_name}|{prefix}{}|{target_name}{attributes}",
-                move_data.name
-            ));
+            let mut line = String::with_capacity(
+                16 + source_name.len()
+                    + move_data.name.len()
+                    + target_name.len()
+                    + attributes.len(),
+            );
+            for part in [
+                "|move|",
+                &source_name,
+                "|",
+                prefix,
+                &move_data.name,
+                "|",
+                &target_name,
+                attributes,
+            ] {
+                line.push_str(part);
+            }
+            self.add(line);
             base
         };
         if z_powered && damaging_z {
@@ -9845,12 +9890,15 @@ impl Battle {
                 "-boost"
             };
             if changed != 0 || !is_self {
-                let mut line = format!(
-                    "|{event}|{}|{}|{}",
-                    self.ident(pos),
-                    stat.id(),
-                    changed.abs()
-                );
+                let mut line = String::with_capacity(48);
+                line.push('|');
+                line.push_str(event);
+                line.push('|');
+                self.ident(pos).push_to(&mut line);
+                line.push('|');
+                line.push_str(stat.id());
+                line.push('|');
+                crate::mechanics::push_decimal(&mut line, u64::from(changed.unsigned_abs()));
                 if changed != 0 {
                     match label {
                         Some(BoostLabel::Item(item)) => {
