@@ -261,6 +261,13 @@ mod column {
 trait ViewFields {
     type Error;
     fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result<(), Self::Error>;
+    fn legal(&mut self, legal: &[Legal<'_>], packed: bool) -> Result<(), Self::Error> {
+        if packed {
+            self.field("legal", &PackedLegalList(legal))
+        } else {
+            self.field("legal", &LegalList(legal))
+        }
+    }
     /// Write a known packed column. JSON maps use the field name.
     fn column(
         &mut self,
@@ -320,11 +327,7 @@ impl WireView<'_> {
         let index = player.index();
         let foe = player.foe().index();
         let public = game.public.view(player);
-        if packed {
-            fields.field("legal", &PackedLegalList(self.legal))?;
-        } else {
-            fields.field("legal", &LegalList(self.legal))?;
-        }
+        fields.legal(self.legal, packed)?;
         fields.field("weather", &public.weather)?;
         fields.field("terrain", &public.terrain)?;
         fields.field("pseudo", &public.pseudo)?;

@@ -133,11 +133,12 @@ struct ViewDelta {
     fields: Vec<Vec<u8>>,
     own: [Vec<u8>; 6],
     opponent: [Vec<u8>; 6],
-    packed_own: [MonFields; 6],
-    packed_opp: [MonFields; 6],
+    packed_own: [SavedColumns; 6],
+    packed_opp: [SavedColumns; 6],
     opp_revisions: [Option<usize>; 6],
     bench: [Option<BenchState>; 6],
     native: [NativeVersions; 6],
+    legal: Option<Vec<LegalKey>>,
     history_count: usize,
     history_len: usize,
 }
@@ -314,6 +315,7 @@ impl ViewDelta {
             index: 0,
             comma: false,
             codec: &mut *codec,
+            legal: &mut self.legal,
         };
         view.header(&mut fields)?;
         view.details(&mut fields, packed.is_some())?;
@@ -545,10 +547,102 @@ struct DeltaFields<'a, C> {
     index: usize,
     comma: bool,
     codec: &'a mut C,
+    legal: &'a mut Option<Vec<LegalKey>>,
+}
+
+/// A packed legal action as last serialized. A packed preview list is
+/// always written as `1`, whatever its rows.
+#[derive(PartialEq)]
+enum LegalKey {
+    Preview,
+    Move(usize, usize, String, bool),
+    Switch(usize, usize, String, usize, bool),
+}
+
+impl LegalKey {
+    fn matches(&self, action: &Legal<'_>) -> bool {
+        match (self, action) {
+            (Self::Preview, Legal::Preview { .. }) => true,
+            (
+                Self::Move(id, slot, name, mega),
+                Legal::Move {
+                    id: i,
+                    slot: s,
+                    name: n,
+                    mega: m,
+                    ..
+                },
+            ) => id == i && slot == s && name == n && mega == m,
+            (
+                Self::Switch(id, slot, species, party, revive),
+                Legal::Switch {
+                    id: i,
+                    slot: s,
+                    species: n,
+                    party_slot: p,
+                    revive: r,
+                    ..
+                },
+            ) => id == i && slot == s && species == n && party == p && revive == r,
+            _ => false,
+        }
+    }
+
+    fn new(action: &Legal<'_>) -> Self {
+        match *action {
+            Legal::Preview { .. } => Self::Preview,
+            Legal::Move {
+                id,
+                slot,
+                name,
+                mega,
+                ..
+            } => Self::Move(id, slot, name.to_owned(), mega),
+            Legal::Switch {
+                id,
+                slot,
+                species,
+                party_slot,
+                revive,
+                ..
+            } => Self::Switch(id, slot, species.to_owned(), party_slot, revive),
+        }
+    }
+}
+
+fn packed_legal_matches(saved: &[LegalKey], legal: &[Legal<'_>]) -> bool {
+    match (saved.first(), legal.first()) {
+        (Some(LegalKey::Preview), Some(Legal::Preview { .. })) => true,
+        _ => saved.len() == legal.len() && saved.iter().zip(legal).all(|(a, b)| a.matches(b)),
+    }
 }
 
 impl<C: Codec> ViewFields for DeltaFields<'_, C> {
     type Error = Error;
+
+    fn legal(&mut self, legal: &[Legal<'_>], packed: bool) -> Result {
+        if !packed {
+            return self.field("legal", &LegalList(legal));
+        }
+        // An unchanged list would serialize to the bytes already sent.
+        if self.index < self.previous.len()
+            && self
+                .legal
+                .as_deref()
+                .is_some_and(|saved| packed_legal_matches(saved, legal))
+        {
+            self.index += 1;
+            return Ok(());
+        }
+        self.field("legal", &PackedLegalList(legal))?;
+        let saved = self.legal.get_or_insert_with(Vec::new);
+        saved.clear();
+        match legal.first() {
+            Some(first @ Legal::Preview { .. }) => saved.push(LegalKey::new(first)),
+            _ => saved.extend(legal.iter().map(LegalKey::new)),
+        }
+        Ok(())
+    }
 
     fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result {
         self.scratch.clear();
@@ -626,6 +720,7 @@ mod tests {
     }
 }
 
+/// The columns of one slot written for the current reply.
 #[derive(Default)]
 struct MonFields {
     bytes: Vec<u8>,
@@ -636,12 +731,22 @@ struct MonFields {
     versions: [usize; MON_FIELD_COUNT],
 }
 
+/// The columns of one slot as last sent. Each column keeps its own buffer,
+/// so a row update only rewrites the columns that changed.
+#[derive(Default)]
+struct SavedColumns {
+    columns: [Vec<u8>; MON_FIELD_COUNT],
+    mask: u32,
+    cached: u32,
+    versions: [usize; MON_FIELD_COUNT],
+}
+
 /// Writes the columns of one slot, reusing the previous bytes of any column
 /// whose version is unchanged. Public columns use projection revisions and
 /// battle-state columns of an own slot use `NativeVersions`.
 struct ReuseColumns<'a, C>(
     &'a mut MonFields,
-    &'a MonFields,
+    &'a SavedColumns,
     &'a mut C,
     Option<&'a [usize; MON_FIELD_COUNT]>,
 );
@@ -728,123 +833,102 @@ struct NativeSnapshot {
 impl NativeVersions {
     fn observe(&mut self, mon: &OwnMon<'_>) -> Option<&[usize; MON_FIELD_COUNT]> {
         let p = mon.actual?;
-        let disabled = |i| {
-            mon.battle
-                .actual_move_disabled(mon.player, mon.party_slot.unwrap(), i)
-        };
-        let mut changed = 0u32;
-        let snapshot = match &mut self.snapshot {
-            Some(snapshot) => {
-                let mut mark = |column: usize, same: bool| {
-                    if !same {
-                        changed |= 1 << column;
-                    }
-                };
-                mark(column::SPECIES, snapshot.species == p.species.name);
-                mark(
-                    column::HP,
-                    snapshot.hp == p.hp && snapshot.max_hp == p.max_hp.get(),
-                );
-                mark(column::CURRENT_HP, snapshot.hp == p.hp);
-                mark(column::MAX_HP, snapshot.max_hp == p.max_hp.get());
-                mark(column::FAINTED, (snapshot.hp == 0) == (p.hp == 0));
-                mark(column::STATS, snapshot.stats == p.stats);
-                mark(column::STATUS, snapshot.status == p.status.id());
-                mark(
-                    column::BOOSTS,
-                    snapshot.boosts == STATS.map(|stat| p.boosts.get(stat)),
-                );
-                mark(column::TYPES, p.types().eq(snapshot.types.iter().copied()));
-                mark(column::ACTIVE, snapshot.active == mon.active);
-                mark(column::TIMES_ATTACKED, snapshot.hits == p.times_attacked);
-                mark(column::VOLATILE_IDS, snapshot.volatiles == p.volatile_ids());
-                mark(column::ITEM, snapshot.item == p.item);
-                mark(column::ABILITY, snapshot.ability == p.ability);
-                mark(column::INDEX, snapshot.slot == mon.slot);
-                mark(column::SELECTED, snapshot.selected == mon.selected);
-                if snapshot.moves.len() != p.moves.len() {
-                    for column in column::MOVES_PACKED {
-                        changed |= 1 << column;
-                    }
-                } else {
-                    for (i, ((id, pp, max_pp, was_disabled), m)) in
-                        snapshot.moves.iter().zip(&p.moves).enumerate()
-                    {
-                        if *id != m.id
-                            || *pp != m.pp
-                            || *max_pp != m.max_pp
-                            || *was_disabled != disabled(i)
-                        {
-                            // A list of moves is one column. Otherwise each
-                            // packed move has its own column.
-                            changed |= 1
-                                << column::MOVES_PACKED
-                                    .get(i)
-                                    .copied()
-                                    .filter(|_| (1..=4).contains(&p.moves.len()))
-                                    .unwrap_or(column::MOVES);
-                        }
-                    }
-                }
-                if changed == 0 {
-                    return Some(&self.versions);
-                }
-                snapshot
-            }
-            None => {
-                changed = u32::MAX;
-                self.snapshot.insert(NativeSnapshot {
-                    species: "",
-                    hp: 0,
-                    max_hp: 0,
-                    stats: p.stats,
-                    status: "",
-                    boosts: [0; STATS.len()],
-                    types: Vec::new(),
-                    active: false,
-                    hits: 0,
-                    volatiles: Vec::new(),
-                    moves: Vec::new(),
-                    item: String::new(),
-                    ability: String::new(),
-                    slot: 0,
-                    selected: None,
-                })
+        let mut changed = if self.snapshot.is_none() { u32::MAX } else { 0 };
+        let snapshot = self.snapshot.get_or_insert_with(|| NativeSnapshot {
+            species: "",
+            hp: 0,
+            max_hp: 0,
+            stats: p.stats,
+            status: "",
+            boosts: [0; STATS.len()],
+            types: Vec::new(),
+            active: false,
+            hits: 0,
+            volatiles: Vec::new(),
+            moves: Vec::new(),
+            item: String::new(),
+            ability: String::new(),
+            slot: 0,
+            selected: None,
+        });
+        let mut set = |column: usize, same: bool| {
+            if !same {
+                changed |= 1 << column;
             }
         };
-        snapshot.species = p.species.name.as_str();
-        snapshot.hp = p.hp;
-        snapshot.max_hp = p.max_hp.get();
+        let species = p.species.name.as_str();
+        set(column::SPECIES, snapshot.species == species);
+        snapshot.species = species;
+        let (hp, max_hp) = (p.hp, p.max_hp.get());
+        set(column::HP, snapshot.hp == hp && snapshot.max_hp == max_hp);
+        set(column::CURRENT_HP, snapshot.hp == hp);
+        set(column::MAX_HP, snapshot.max_hp == max_hp);
+        set(column::FAINTED, (snapshot.hp == 0) == (hp == 0));
+        snapshot.hp = hp;
+        snapshot.max_hp = max_hp;
+        set(column::STATS, snapshot.stats == p.stats);
         snapshot.stats = p.stats;
-        snapshot.status = p.status.id();
-        snapshot.boosts = STATS.map(|stat| p.boosts.get(stat));
-        snapshot.types.clear();
-        snapshot.types.extend(p.types());
+        let status = p.status.id();
+        set(column::STATUS, snapshot.status == status);
+        snapshot.status = status;
+        let boosts = STATS.map(|stat| p.boosts.get(stat));
+        set(column::BOOSTS, snapshot.boosts == boosts);
+        snapshot.boosts = boosts;
+        if !p.types().eq(snapshot.types.iter().copied()) {
+            set(column::TYPES, false);
+            snapshot.types.clear();
+            snapshot.types.extend(p.types());
+        }
+        set(column::ACTIVE, snapshot.active == mon.active);
         snapshot.active = mon.active;
+        set(column::TIMES_ATTACKED, snapshot.hits == p.times_attacked);
         snapshot.hits = p.times_attacked;
-        snapshot.volatiles.clear();
-        snapshot.volatiles.extend_from_slice(p.volatile_ids());
-        snapshot.moves.truncate(p.moves.len());
-        for (i, m) in p.moves.iter().enumerate() {
-            let row = (m.id.clone(), m.pp, m.max_pp, disabled(i));
-            if let Some(saved) = snapshot.moves.get_mut(i) {
-                if *saved != row {
-                    *saved = row;
-                }
-            } else {
-                snapshot.moves.push(row);
-            }
+        if snapshot.volatiles != p.volatile_ids() {
+            set(column::VOLATILE_IDS, false);
+            snapshot.volatiles.clear();
+            snapshot.volatiles.extend_from_slice(p.volatile_ids());
         }
         if snapshot.item != p.item {
+            set(column::ITEM, false);
             snapshot.item.clone_from(&p.item);
         }
         if snapshot.ability != p.ability {
+            set(column::ABILITY, false);
             snapshot.ability.clone_from(&p.ability);
         }
+        set(column::INDEX, snapshot.slot == mon.slot);
         snapshot.slot = mon.slot;
+        set(column::SELECTED, snapshot.selected == mon.selected);
         snapshot.selected = mon.selected;
-        for column in 0..MON_FIELD_COUNT {
-            if changed & (1 << column) != 0 {
+        // A list of moves is one column. Otherwise each packed move has its own.
+        let packed = (1..=column::MOVES_PACKED.len()).contains(&p.moves.len());
+        if snapshot.moves.len() != p.moves.len() {
+            for column in column::MOVES_PACKED {
+                changed |= 1 << column;
+            }
+            snapshot.moves.resize_with(p.moves.len(), Default::default);
+        }
+        for (i, (saved, m)) in snapshot.moves.iter_mut().zip(&p.moves).enumerate() {
+            let disabled = mon
+                .battle
+                .actual_move_disabled(mon.player, mon.party_slot.unwrap(), i);
+            if saved.0 != m.id || saved.1 != m.pp || saved.2 != m.max_pp || saved.3 != disabled {
+                changed |= 1
+                    << if packed {
+                        column::MOVES_PACKED[i]
+                    } else {
+                        column::MOVES
+                    };
+                saved.0.clone_from(&m.id);
+                saved.1 = m.pp;
+                saved.2 = m.max_pp;
+                saved.3 = disabled;
+            }
+        }
+        while changed != 0 {
+            let column = changed.trailing_zeros() as usize;
+            changed ^= 1 << column;
+            if column < MON_FIELD_COUNT {
                 self.next += 1;
                 self.versions[column] = NATIVE_VERSION + self.next;
             }
@@ -907,46 +991,54 @@ impl MonFields {
         out: &mut Vec<u8>,
         pending: &mut bool,
         slot: usize,
-        previous: &mut Self,
+        saved: &mut SavedColumns,
         codec: &mut C,
     ) {
-        let mut changed = self.mask & !previous.mask;
-        let mut old_columns = self.mask & previous.mask & !self.from_previous;
+        let mut changed = self.mask & !saved.mask;
+        let mut old_columns = self.mask & saved.mask & !self.from_previous;
         while old_columns != 0 {
             let column = old_columns.trailing_zeros() as usize;
             let bit = 1 << column;
             old_columns ^= bit;
-            if self.value(column) != previous.value(column) {
+            if self.value(column) != saved.columns[column] {
                 changed |= bit;
             }
         }
-        if changed == 0 && self.mask == previous.mask {
-            return;
+        if changed != 0 || self.mask != saved.mask {
+            codec.separate(out, pending);
+            codec.uint(out, slot);
+            codec.comma(out);
+            codec.open_array(out);
+            codec.uint(out, self.mask as usize);
+            codec.comma(out);
+            codec.uint(out, changed as usize);
+            let mut columns = changed;
+            while columns != 0 {
+                let column = columns.trailing_zeros() as usize;
+                columns ^= 1 << column;
+                codec.comma(out);
+                out.extend_from_slice(self.value(column));
+            }
+            codec.close_array(out);
         }
-        codec.separate(out, pending);
-        codec.uint(out, slot);
-        codec.comma(out);
-        codec.open_array(out);
-        codec.uint(out, self.mask as usize);
-        codec.comma(out);
-        codec.uint(out, changed as usize);
+        // Unchanged columns keep their saved bytes. Versions of every cached
+        // column now describe those bytes, whether or not the row was sent.
         while changed != 0 {
             let column = changed.trailing_zeros() as usize;
             changed ^= 1 << column;
-            codec.comma(out);
-            out.extend_from_slice(self.value(column));
+            let (start, end) = self.offsets[column];
+            let saved_column = &mut saved.columns[column];
+            saved_column.clear();
+            saved_column.extend_from_slice(&self.bytes[start..end]);
         }
-        codec.close_array(out);
-        // Reused bytes only need to be copied when saving a changed row. A
-        // row with no changes retains its entire previous buffer.
-        while self.from_previous != 0 {
-            let column = self.from_previous.trailing_zeros() as usize;
-            self.from_previous ^= 1 << column;
-            let start = self.bytes.len();
-            self.bytes.extend_from_slice(previous.value(column));
-            self.offsets[column] = (start, self.bytes.len());
+        saved.mask = self.mask;
+        saved.cached = self.cached;
+        let mut cached = self.cached;
+        while cached != 0 {
+            let column = cached.trailing_zeros() as usize;
+            cached ^= 1 << column;
+            saved.versions[column] = self.versions[column];
         }
-        std::mem::swap(self, previous);
     }
 }
 

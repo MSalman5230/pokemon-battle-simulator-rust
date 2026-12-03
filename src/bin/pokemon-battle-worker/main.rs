@@ -290,8 +290,12 @@ impl Worker {
                         state.0.clear();
                         return;
                     }
+                    let round = std::mem::take(&mut state.0);
+                    // Write without holding the queue, so other workers can
+                    // record finished games and claim new ones meanwhile.
+                    drop(state);
                     let mut part = Vec::new();
-                    for &done in &state.0 {
+                    for &done in &round {
                         let job = jobs[done].lock().unwrap();
                         part.extend_from_slice(b"{\"id\":");
                         part.extend_from_slice(id.as_bytes());
@@ -301,10 +305,9 @@ impl Worker {
                         part.extend_from_slice(&job.2.1.reply);
                         part.extend_from_slice(b"]]}\n");
                     }
-                    state.0.clear();
                     let mut stdout = io::stdout().lock();
                     if let Err(e) = stdout.write_all(&part).and_then(|()| stdout.flush()) {
-                        state.2 = Some(e.to_string());
+                        ready.lock().unwrap().2 = Some(e.to_string());
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
