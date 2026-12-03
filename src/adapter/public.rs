@@ -151,6 +151,10 @@ impl PublicMon {
             )
     }
 
+    pub(super) fn base_species(&self) -> Option<&str> {
+        self.fields[0].as_ref().and_then(Value::as_str)
+    }
+
     pub(super) fn is_fresh(&self) -> bool {
         self.fresh
     }

@@ -197,6 +197,7 @@ pub struct Game {
 }
 
 struct OriginalSet {
+    species: Box<str>,
     fresh: public::PublicMon,
     item: String,
     ability: String,
@@ -209,6 +210,7 @@ impl OriginalSet {
     fn new(set: &Value) -> Self {
         let species = set["species"].as_str().unwrap();
         Self {
+            species: species.into(),
             fresh: fresh_mon(species),
             item: to_id(set["item"].as_str().unwrap_or("")),
             ability: to_id(set["ability"].as_str().unwrap_or("")),

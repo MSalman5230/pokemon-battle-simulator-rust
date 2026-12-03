@@ -254,7 +254,9 @@ impl Worker {
         let pool = match pool {
             Pool::Spin(pool) => {
                 let stream = self.stream_steps;
-                let flush_at = pool.threads();
+                // Small rounds let the client start decoding early without a
+                // write for every game. The last games go out with the reply.
+                const ROUND: usize = 2;
                 let jobs: Vec<_> = jobs.into_iter().map(Mutex::new).collect();
                 let failed = std::sync::atomic::AtomicBool::new(false);
                 // Completed games waiting to be streamed, and the bytes written so far.
@@ -281,7 +283,7 @@ impl Worker {
                     let mut state = ready.lock().unwrap();
                     state.0.push(index);
                     state.1 += 1;
-                    if state.0.len() < flush_at && state.1 < jobs.len() {
+                    if state.0.len() < ROUND || state.1 == jobs.len() {
                         return;
                     }
                     if failed.load(std::sync::atomic::Ordering::Relaxed) || state.2.is_some() {
@@ -306,7 +308,25 @@ impl Worker {
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
-                let write_error = ready.into_inner().unwrap().2;
+                let (remaining, _, write_error) = ready.into_inner().unwrap();
+                if stream
+                    && write_error.is_none()
+                    && !failed.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    // The reply prefix is already in `out`. Put the last parts first.
+                    let prefix = std::mem::take(out);
+                    for &done in &remaining {
+                        let job = jobs[done].lock().unwrap();
+                        out.extend_from_slice(b"{\"id\":");
+                        out.extend_from_slice(id.as_bytes());
+                        out.extend_from_slice(b",\"part\":[");
+                        out.extend_from_slice(done.to_string().as_bytes());
+                        out.extend_from_slice(b",[");
+                        out.extend_from_slice(&job.2.1.reply);
+                        out.extend_from_slice(b"]]}\n");
+                    }
+                    out.extend_from_slice(&prefix);
+                }
                 let mut first_error = None;
                 if !stream {
                     out.push(b'[');

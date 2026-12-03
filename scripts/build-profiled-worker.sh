@@ -22,9 +22,13 @@ export CARGO_TARGET_DIR="$profile_dir/target"
 export CARGO_PROFILE_RELEASE_LTO=fat
 worker="$CARGO_TARGET_DIR/release/pokemon-battle-worker"
 RUSTFLAGS="-C target-cpu=native -C profile-generate=$raw" cargo build --release --locked
-for run in {1..8}; do
+# Train both the packed JSON and binary observation paths.
+for run in {1..4}; do
     LLVM_PROFILE_FILE="$raw/train-%p.profraw" "$worker" \
         --packed-delta-observations --parallel-steps 4 < "$workload" > /dev/null
+    LLVM_PROFILE_FILE="$raw/train-%p.profraw" "$worker" \
+        --binary-delta-observations --parallel-steps 3 --spin-us 300 --stream-steps \
+        < "$workload" > /dev/null
 done
 "$profdata" merge "$raw"/train-*.profraw -o "$profile_dir/worker.profdata"
 export RUSTFLAGS="-C target-cpu=native -C profile-use=$profile_dir/worker.profdata"

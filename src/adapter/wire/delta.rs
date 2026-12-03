@@ -137,6 +137,7 @@ struct ViewDelta {
     packed_opp: [MonFields; 6],
     opp_revisions: [Option<usize>; 6],
     bench: [Option<BenchState>; 6],
+    native: [NativeVersions; 6],
     history_count: usize,
     history_len: usize,
 }
@@ -336,8 +337,9 @@ impl ViewDelta {
                 }
                 *previous = BenchState::capture(&mon);
                 temp.clear();
+                let versions = self.native[mon.slot].observe(&mon);
                 mon.fields(
-                    &mut ReuseColumns(temp, &self.packed_own[mon.slot], &mut *codec),
+                    &mut ReuseColumns(temp, &self.packed_own[mon.slot], &mut *codec, versions),
                     true,
                     reuse_public,
                 )?;
@@ -376,7 +378,7 @@ impl ViewDelta {
                     continue;
                 }
                 temp.clear();
-                let mut columns = ReuseColumns(temp, &self.packed_opp[slot], &mut *codec);
+                let mut columns = ReuseColumns(temp, &self.packed_opp[slot], &mut *codec, None);
                 for (key, value, revision) in mon.revisions() {
                     if key != "nickname" {
                         columns.visible_field(key, value, revision)?;
@@ -579,6 +581,51 @@ const EXTRA_FIELDS: [&str; 9] = [
 ];
 const MON_FIELD_COUNT: usize = public::MON_FIELDS.len() + EXTRA_FIELDS.len();
 
+#[cfg(test)]
+mod tests {
+    use super::{super::column, *};
+
+    #[test]
+    fn packed_column_constants_match_names() {
+        let index = |name| {
+            public::field_index(name)
+                .or_else(|| {
+                    EXTRA_FIELDS
+                        .iter()
+                        .position(|key| *key == name)
+                        .map(|i| i + public::MON_FIELDS.len())
+                })
+                .unwrap()
+        };
+        for (name, value) in [
+            ("species", column::SPECIES),
+            ("hp", column::HP),
+            ("status", column::STATUS),
+            ("boosts", column::BOOSTS),
+            ("moves", column::MOVES),
+            ("item", column::ITEM),
+            ("ability", column::ABILITY),
+            ("active", column::ACTIVE),
+            ("fainted", column::FAINTED),
+            ("types", column::TYPES),
+            ("times_attacked", column::TIMES_ATTACKED),
+            ("identity_uncertain", column::IDENTITY_UNCERTAIN),
+            ("nickname", column::NICKNAME),
+            ("current_hp", column::CURRENT_HP),
+            ("max_hp", column::MAX_HP),
+            ("stats", column::STATS),
+            ("volatile_ids", column::VOLATILE_IDS),
+            ("index", column::INDEX),
+            ("selected", column::SELECTED),
+        ] {
+            assert_eq!(index(name), value, "{name}");
+        }
+        for (name, value) in PACKED_MOVE_COLUMNS.iter().zip(column::MOVES_PACKED) {
+            assert_eq!(index(name), value, "{name}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct MonFields {
     bytes: Vec<u8>,
@@ -589,24 +636,23 @@ struct MonFields {
     versions: [usize; MON_FIELD_COUNT],
 }
 
-struct ReuseColumns<'a, C>(&'a mut MonFields, &'a MonFields, &'a mut C);
+/// Writes the columns of one slot, reusing the previous bytes of any column
+/// whose version is unchanged. Public columns use projection revisions and
+/// battle-state columns of an own slot use `NativeVersions`.
+struct ReuseColumns<'a, C>(
+    &'a mut MonFields,
+    &'a MonFields,
+    &'a mut C,
+    Option<&'a [usize; MON_FIELD_COUNT]>,
+);
 
-impl<C: Codec> ViewFields for ReuseColumns<'_, C> {
-    type Error = Error;
-
-    fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result {
-        self.0.field(name, value, self.2)
-    }
-
-    fn visible_field(
+impl<C: Codec> ReuseColumns<'_, C> {
+    fn versioned(
         &mut self,
-        name: &str,
-        value: &Value,
-        revision: Option<(usize, usize)>,
+        column: usize,
+        version: usize,
+        value: &(impl Serialize + ?Sized),
     ) -> Result {
-        let Some((column, version)) = revision else {
-            return self.field(name, value);
-        };
         let flag = 1 << column;
         if self.1.cached & flag != 0 && self.1.versions[column] == version {
             self.0.from_previous |= flag;
@@ -619,6 +665,191 @@ impl<C: Codec> ViewFields for ReuseColumns<'_, C> {
         self.0.cached |= flag;
         self.0.versions[column] = version;
         Ok(())
+    }
+}
+
+impl<C: Codec> ViewFields for ReuseColumns<'_, C> {
+    type Error = Error;
+
+    fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result {
+        self.0.field(name, value, self.2)
+    }
+
+    fn column(&mut self, column: usize, _name: &str, value: &(impl Serialize + ?Sized)) -> Result {
+        match self.3.map(|versions| versions[column]) {
+            Some(version) if version != 0 => self.versioned(column, version, value),
+            _ => self.0.field_at(column, value, self.2),
+        }
+    }
+
+    fn visible_field(
+        &mut self,
+        name: &str,
+        value: &Value,
+        revision: Option<(usize, usize)>,
+    ) -> Result {
+        let Some((column, version)) = revision else {
+            return self.field(name, value);
+        };
+        self.versioned(column, version, value)
+    }
+}
+
+// Native versions never collide with public projection revisions.
+const NATIVE_VERSION: usize = 1 << 48;
+
+/// Versions of the battle-state columns most recently written for one own
+/// slot. A column's version changes exactly when its typed source changes.
+#[derive(Default)]
+struct NativeVersions {
+    snapshot: Option<NativeSnapshot>,
+    versions: [usize; MON_FIELD_COUNT],
+    next: usize,
+}
+
+struct NativeSnapshot {
+    species: &'static str,
+    hp: u32,
+    max_hp: u32,
+    stats: crate::mechanics::Stats,
+    status: &'static str,
+    boosts: [i8; STATS.len()],
+    types: Vec<&'static str>,
+    active: bool,
+    hits: u32,
+    volatiles: Vec<&'static str>,
+    moves: Vec<(String, u8, u8, bool)>,
+    item: String,
+    ability: String,
+    slot: usize,
+    selected: Option<bool>,
+}
+
+impl NativeVersions {
+    fn observe(&mut self, mon: &OwnMon<'_>) -> Option<&[usize; MON_FIELD_COUNT]> {
+        let p = mon.actual?;
+        let disabled = |i| {
+            mon.battle
+                .actual_move_disabled(mon.player, mon.party_slot.unwrap(), i)
+        };
+        let mut changed = 0u32;
+        let snapshot = match &mut self.snapshot {
+            Some(snapshot) => {
+                let mut mark = |column: usize, same: bool| {
+                    if !same {
+                        changed |= 1 << column;
+                    }
+                };
+                mark(column::SPECIES, snapshot.species == p.species.name);
+                mark(
+                    column::HP,
+                    snapshot.hp == p.hp && snapshot.max_hp == p.max_hp.get(),
+                );
+                mark(column::CURRENT_HP, snapshot.hp == p.hp);
+                mark(column::MAX_HP, snapshot.max_hp == p.max_hp.get());
+                mark(column::FAINTED, (snapshot.hp == 0) == (p.hp == 0));
+                mark(column::STATS, snapshot.stats == p.stats);
+                mark(column::STATUS, snapshot.status == p.status.id());
+                mark(
+                    column::BOOSTS,
+                    snapshot.boosts == STATS.map(|stat| p.boosts.get(stat)),
+                );
+                mark(column::TYPES, p.types().eq(snapshot.types.iter().copied()));
+                mark(column::ACTIVE, snapshot.active == mon.active);
+                mark(column::TIMES_ATTACKED, snapshot.hits == p.times_attacked);
+                mark(column::VOLATILE_IDS, snapshot.volatiles == p.volatile_ids());
+                mark(column::ITEM, snapshot.item == p.item);
+                mark(column::ABILITY, snapshot.ability == p.ability);
+                mark(column::INDEX, snapshot.slot == mon.slot);
+                mark(column::SELECTED, snapshot.selected == mon.selected);
+                if snapshot.moves.len() != p.moves.len() {
+                    for column in column::MOVES_PACKED {
+                        changed |= 1 << column;
+                    }
+                } else {
+                    for (i, ((id, pp, max_pp, was_disabled), m)) in
+                        snapshot.moves.iter().zip(&p.moves).enumerate()
+                    {
+                        if *id != m.id
+                            || *pp != m.pp
+                            || *max_pp != m.max_pp
+                            || *was_disabled != disabled(i)
+                        {
+                            // A list of moves is one column. Otherwise each
+                            // packed move has its own column.
+                            changed |= 1
+                                << column::MOVES_PACKED
+                                    .get(i)
+                                    .copied()
+                                    .filter(|_| (1..=4).contains(&p.moves.len()))
+                                    .unwrap_or(column::MOVES);
+                        }
+                    }
+                }
+                if changed == 0 {
+                    return Some(&self.versions);
+                }
+                snapshot
+            }
+            None => {
+                changed = u32::MAX;
+                self.snapshot.insert(NativeSnapshot {
+                    species: "",
+                    hp: 0,
+                    max_hp: 0,
+                    stats: p.stats,
+                    status: "",
+                    boosts: [0; STATS.len()],
+                    types: Vec::new(),
+                    active: false,
+                    hits: 0,
+                    volatiles: Vec::new(),
+                    moves: Vec::new(),
+                    item: String::new(),
+                    ability: String::new(),
+                    slot: 0,
+                    selected: None,
+                })
+            }
+        };
+        snapshot.species = p.species.name.as_str();
+        snapshot.hp = p.hp;
+        snapshot.max_hp = p.max_hp.get();
+        snapshot.stats = p.stats;
+        snapshot.status = p.status.id();
+        snapshot.boosts = STATS.map(|stat| p.boosts.get(stat));
+        snapshot.types.clear();
+        snapshot.types.extend(p.types());
+        snapshot.active = mon.active;
+        snapshot.hits = p.times_attacked;
+        snapshot.volatiles.clear();
+        snapshot.volatiles.extend_from_slice(p.volatile_ids());
+        snapshot.moves.truncate(p.moves.len());
+        for (i, m) in p.moves.iter().enumerate() {
+            let row = (m.id.clone(), m.pp, m.max_pp, disabled(i));
+            if let Some(saved) = snapshot.moves.get_mut(i) {
+                if *saved != row {
+                    *saved = row;
+                }
+            } else {
+                snapshot.moves.push(row);
+            }
+        }
+        if snapshot.item != p.item {
+            snapshot.item.clone_from(&p.item);
+        }
+        if snapshot.ability != p.ability {
+            snapshot.ability.clone_from(&p.ability);
+        }
+        snapshot.slot = mon.slot;
+        snapshot.selected = mon.selected;
+        for column in 0..MON_FIELD_COUNT {
+            if changed & (1 << column) != 0 {
+                self.next += 1;
+                self.versions[column] = NATIVE_VERSION + self.next;
+            }
+        }
+        Some(&self.versions)
     }
 }
 
@@ -641,6 +872,15 @@ impl MonFields {
                     "Unknown packed observation column {name}"
                 ))
             })?;
+        self.field_at(column, value, codec)
+    }
+
+    fn field_at<C: Codec>(
+        &mut self,
+        column: usize,
+        value: &(impl Serialize + ?Sized),
+        codec: &mut C,
+    ) -> Result {
         let start = self.bytes.len();
         codec.value(&mut self.bytes, value)?;
         self.offsets[column] = (start, self.bytes.len());

@@ -131,10 +131,6 @@ impl Pool {
         Ok(Self { shared, threads })
     }
 
-    pub fn threads(&self) -> usize {
-        self.threads.len() + 1
-    }
-
     /// Run `job(i)` once for each `i < count` and return when all have finished.
     pub fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
         if count == 0 {

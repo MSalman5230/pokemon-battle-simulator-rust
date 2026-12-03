@@ -42,16 +42,16 @@ export class DeltaDecoder {
     // Decoding writes changed columns straight into the per-slot buffers and
     // then builds the same objects as the JSON decoder.
     #expandBinary(text) {
-        source = text;
-        position = binaryPrefix.length;
+        reader.source = text;
+        reader.position = binaryPrefix.length;
         const key = definition();
         const sequence = uint();
-        const mode = source.charCodeAt(position++);
+        const mode = reader.source.charCodeAt(reader.position++);
         if (mode !== 0x53 && mode !== 0x50) throw new Error('Invalid binary observation mode');
         const previous = this.#base(key, sequence);
-        const table = strings = previous?.strings ?? [];
+        const table = reader.strings = previous?.strings ?? [];
         const fieldIds = previous?.fieldIds ?? [];
-        for (let count = uint(); count > 0; --count) strings.push(definition());
+        for (let count = uint(); count > 0; --count) table.push(definition());
         const state = previous?.state ?? [[[], []], [[], []]];
         expect(0x5b);
         expect(0x5b);
@@ -61,16 +61,18 @@ export class DeltaDecoder {
             const fields = readFields(fieldIds);
             const own = readRows(state[view][0], true);
             const opponent = readRows(state[view][1], false);
-            const history = value();
+            const history = readHistory();
             expect(0x7e);
             patches.push([fields, own, opponent, history]);
         }
         expect(0x7e);
-        const [ended, truncated, winner] = value();
-        const initialSets = source.charCodeAt(position) === 0x7e ? undefined : value();
-        const initialRefs = source.charCodeAt(position) === 0x7e ? undefined : value();
+        expect(0x5b);
+        const ended = member(), truncated = member(), winner = member();
+        endTuple();
+        const initialSets = reader.source.charCodeAt(reader.position) === 0x7e ? undefined : value();
+        const initialRefs = reader.source.charCodeAt(reader.position) === 0x7e ? undefined : value();
         expect(0x7e);
-        if (position !== source.length) throw new Error('Trailing binary observation data');
+        if (reader.position !== reader.source.length) throw new Error('Trailing binary observation data');
         const shared = mode === 0x53;
         const refs = shared ? initialRefs ?? previous?.refs : undefined;
         let p1, p2;
@@ -137,15 +139,15 @@ export class DeltaDecoder {
 
 // Binary value reader. Keep in sync with src/adapter/wire/binary.rs.
 const binaryPrefix = '$battle_delta_v4:';
-let source = '';
-let position = 0;
-let strings = [];
+// One reader state object keeps property access monomorphic and avoids
+// module binding checks in the hot decoding functions.
+const reader = {source: '', position: 0, strings: []};
 const bits = new DataView(new ArrayBuffer(8));
 function uint() {
-    let code = source.charCodeAt(position++);
+    let code = reader.source.charCodeAt(reader.position++);
     if (code < 0x43) return code - 0x23;
     let result = code - 0x5d;
-    while ((code = source.charCodeAt(position++)) >= 0x5d) result = result * 32 + (code - 0x5d);
+    while ((code = reader.source.charCodeAt(reader.position++)) >= 0x5d) result = result * 32 + (code - 0x5d);
     return result * 32 + (code - 0x23);
 }
 
@@ -153,8 +155,8 @@ function definition() {
     const header = uint();
     const length = Math.floor(header / 2);
     if (header % 2 === 0) {
-        const text = source.slice(position, position + length);
-        position += length;
+        const text = reader.source.slice(reader.position, reader.position + length);
+        reader.position += length;
         return text;
     }
     let text = '';
@@ -162,22 +164,51 @@ function definition() {
     return text;
 }
 
+// Scalars are handled here so this stays small enough to inline.
 function value() {
-    const code = source.charCodeAt(position);
-    if (code < 0x43 || code >= 0x5d && code < 0x7d) return uint();
-    ++position;
+    const code = reader.source.charCodeAt(reader.position);
+    if (code < 0x43) return uint();
+    if (code >= 0x5d) {
+        if (code < 0x7d) return uint();
+    } else if (code === 0x53) {
+        ++reader.position;
+        return reader.strings[uint()];
+    } else if (code === 0x46) {
+        ++reader.position;
+        return false;
+    } else if (code === 0x54) {
+        ++reader.position;
+        return true;
+    } else if (code === 0x4e) {
+        ++reader.position;
+        return null;
+    }
+    return compound(code);
+}
+
+// Missing tuple members are undefined, as in a destructured JSON array.
+function member() {
+    return reader.source.charCodeAt(reader.position) === 0x7e ? undefined : value();
+}
+
+function endTuple() {
+    while (reader.source.charCodeAt(reader.position) !== 0x7e) value();
+    ++reader.position;
+}
+
+function compound(code) {
+    ++reader.position;
     switch (code) {
-    case 0x53: return strings[uint()];
     case 0x5b: {
         const array = [];
-        while (source.charCodeAt(position) !== 0x7e) array.push(value());
-        ++position;
+        while (reader.source.charCodeAt(reader.position) !== 0x7e) array.push(value());
+        ++reader.position;
         return array;
     }
     case 0x4f: {
         const object = {};
-        while (source.charCodeAt(position) !== 0x7e) {
-            const key = strings[uint()];
+        while (reader.source.charCodeAt(reader.position) !== 0x7e) {
+            const key = reader.strings[uint()];
             if (key === '__proto__') {
                 Object.defineProperty(object, key,
                     {value: value(), enumerable: true, writable: true, configurable: true});
@@ -185,12 +216,9 @@ function value() {
                 object[key] = value();
             }
         }
-        ++position;
+        ++reader.position;
         return object;
     }
-    case 0x4e: return null;
-    case 0x54: return true;
-    case 0x46: return false;
     case 0x4d: return -uint();
     case 0x44: {
         bits.setUint32(0, uint());
@@ -202,8 +230,28 @@ function value() {
     throw new Error('Invalid binary observation value');
 }
 
+// A history patch is null or [drop, ...entries]. Move rows become objects here.
+function readHistory() {
+    if (reader.source.charCodeAt(reader.position) !== 0x5b) return value();
+    ++reader.position;
+    const history = [value()];
+    while (reader.source.charCodeAt(reader.position) !== 0x7e) {
+        if (reader.source.charCodeAt(reader.position) !== 0x5b) {
+            history.push(value());
+            continue;
+        }
+        ++reader.position;
+        const turn = member(), side = member(), move = member();
+        const actor = member(), species = member(), order = member();
+        endTuple();
+        history.push({turn, side, move, actor, species, order});
+    }
+    ++reader.position;
+    return history;
+}
+
 function expect(code) {
-    if (source.charCodeAt(position++) !== code) throw new Error('Invalid binary observation structure');
+    if (reader.source.charCodeAt(reader.position++) !== code) throw new Error('Invalid binary observation structure');
 }
 
 // Packed view field IDs. Unknown names are read and ignored, like the
@@ -216,39 +264,37 @@ const LEGAL = 4;
 function readFields(fieldIds) {
     expect(0x4f);
     const fields = new Array(viewFields.length);
-    while (source.charCodeAt(position) !== 0x7e) {
+    while (reader.source.charCodeAt(reader.position) !== 0x7e) {
         const id = uint();
         let field = fieldIds[id];
-        if (field === undefined) field = fieldIds[id] = viewField.get(strings[id]) ?? -1;
+        if (field === undefined) field = fieldIds[id] = viewField.get(reader.strings[id]) ?? -1;
         if (field === LEGAL) fields[LEGAL] = readLegal();
         else if (field >= 0) fields[field] = value();
         else value();
     }
-    ++position;
+    ++reader.position;
     return fields;
 }
 
 function readLegal() {
-    if (source.charCodeAt(position) !== 0x5b) {
+    if (reader.source.charCodeAt(reader.position) !== 0x5b) {
         const rows = value();
         return rows === 1 ? preview ??= previewLegal() : rows;
     }
-    ++position;
+    ++reader.position;
     const rows = [];
-    while (source.charCodeAt(position) !== 0x7e) {
+    while (reader.source.charCodeAt(reader.position) !== 0x7e) {
         expect(0x5b);
-        const id = value(), slot = value(), name = value(), extra = value();
-        let revive;
-        if (source.charCodeAt(position) !== 0x7e) revive = value();
-        while (source.charCodeAt(position) !== 0x7e) value();
-        ++position;
+        const id = member(), slot = member(), name = member(), extra = member();
+        const revive = member();
+        endTuple();
         rows.push(revive === undefined
             ? {id, kind: 'move', slot, move: name, mega: extra,
                 choice: (extra ? megaChoices : moveChoices)[slot] ?? `move ${slot + 1}${extra ? ' mega' : ''}`}
             : {id, kind: 'switch', slot, species: name, party_slot: extra, revive,
                 choice: switchChoices[extra] ?? `switch ${extra + 1}`});
     }
-    ++position;
+    ++reader.position;
     return rows;
 }
 
@@ -256,7 +302,7 @@ function readLegal() {
 function readRows(buffers, own) {
     expect(0x5b);
     const rows = [];
-    while (source.charCodeAt(position) !== 0x7e) {
+    while (reader.source.charCodeAt(reader.position) !== 0x7e) {
         const slot = uint();
         expect(0x5b);
         const mask = uint();
@@ -271,7 +317,7 @@ function readRows(buffers, own) {
         expect(0x7e);
         rows.push(slot, mask, changed);
     }
-    ++position;
+    ++reader.position;
     return rows;
 }
 

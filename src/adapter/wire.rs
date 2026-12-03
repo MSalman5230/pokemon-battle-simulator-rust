@@ -214,9 +214,63 @@ impl Serialize for WireView<'_> {
     }
 }
 
+/// Packed Pokémon columns, in `public::MON_FIELDS` order followed by the
+/// delta encoder's extra columns.
+mod column {
+    pub const SPECIES: usize = 1;
+    pub const HP: usize = 2;
+    pub const STATUS: usize = 3;
+    pub const BOOSTS: usize = 4;
+    pub const MOVES: usize = 5;
+    pub const ITEM: usize = 6;
+    pub const ABILITY: usize = 7;
+    pub const ACTIVE: usize = 9;
+    pub const FAINTED: usize = 10;
+    pub const TYPES: usize = 11;
+    pub const TIMES_ATTACKED: usize = 14;
+    pub const IDENTITY_UNCERTAIN: usize = 20;
+    pub const NICKNAME: usize = 21;
+    pub const CURRENT_HP: usize = 23;
+    pub const MAX_HP: usize = 24;
+    pub const STATS: usize = 25;
+    pub const VOLATILE_IDS: usize = 26;
+    pub const INDEX: usize = 27;
+    pub const SELECTED: usize = 28;
+    pub const MOVES_PACKED: [usize; 4] = [MOVES, 29, 30, 31];
+
+    pub const fn bit(column: usize) -> u32 {
+        1 << column
+    }
+
+    /// Visible fields never copied into an own roster entry.
+    pub const OWN_HIDDEN: u32 = bit(MOVES) | bit(ITEM) | bit(ABILITY);
+    /// Visible fields replaced by the owner's battle state when it exists.
+    pub const OWN_NATIVE: u32 = bit(SPECIES)
+        | bit(HP)
+        | bit(STATUS)
+        | bit(BOOSTS)
+        | bit(TYPES)
+        | bit(ACTIVE)
+        | bit(FAINTED)
+        | bit(IDENTITY_UNCERTAIN)
+        | bit(TIMES_ATTACKED);
+    /// Visible fields still sent for an own entry linked to a public one.
+    pub const OWN_LINKED: u32 = bit(HP) | bit(NICKNAME);
+}
+
 trait ViewFields {
     type Error;
     fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result<(), Self::Error>;
+    /// Write a known packed column. JSON maps use the field name.
+    fn column(
+        &mut self,
+        column: usize,
+        name: &str,
+        value: &(impl Serialize + ?Sized),
+    ) -> Result<(), Self::Error> {
+        let _ = column;
+        self.field(name, value)
+    }
     fn visible_field(
         &mut self,
         name: &str,
@@ -361,8 +415,10 @@ impl<'a> OwnRoster<'a> {
         let public = &self.game.public.view(self.player).teams[index];
         sets.iter().enumerate().map(move |(slot, set)| {
             let original = &self.game.originals[index][slot];
-            let species = set["species"].as_str().unwrap();
-            let public_slot = public.iter().position(|m| m["base_species"] == species);
+            let species = &*original.species;
+            let public_slot = public
+                .iter()
+                .position(|m| m.base_species() == Some(species));
             let visible = public_slot.map(|i| &public[i]);
             let actual = party
                 .iter()
@@ -519,47 +575,55 @@ impl OwnMon<'_> {
         packed: bool,
         reuse_public: bool,
     ) -> Result<(), F::Error> {
+        let linked = reuse_public && self.public_slot.is_some();
         for (key, value, revision) in self.visible.revisions() {
-            if reuse_public && self.public_slot.is_some() && !matches!(key, "hp" | "nickname") {
-                // The opponent projection already has every other
-                // visible field, including fields replaced below.
+            let skip = if let Some((index, _)) = revision {
+                let bit = column::bit(index);
+                // The opponent projection already has every other visible
+                // field of a linked entry, including fields replaced below.
+                linked && column::OWN_LINKED & bit == 0
+                    || column::OWN_HIDDEN & bit != 0
+                    || self.actual.is_some() && column::OWN_NATIVE & bit != 0
+            } else {
+                linked && !matches!(key, "hp" | "nickname")
+                    || matches!(key, "moves" | "item" | "ability")
+                    || self.actual.is_some()
+                        && matches!(
+                            key,
+                            "species"
+                                | "hp"
+                                | "status"
+                                | "boosts"
+                                | "types"
+                                | "active"
+                                | "fainted"
+                                | "identity_uncertain"
+                                | "times_attacked"
+                        )
+            };
+            if skip {
                 continue;
             }
-            if matches!(key, "moves" | "item" | "ability")
-                || self.actual.is_some()
-                    && matches!(
-                        key,
-                        "species"
-                            | "hp"
-                            | "status"
-                            | "boosts"
-                            | "types"
-                            | "active"
-                            | "fainted"
-                            | "identity_uncertain"
-                            | "times_attacked"
-                    )
-            {
-                continue;
-            }
+            let hp = revision.map_or(key == "hp", |(index, _)| index == column::HP);
             fields.visible_field(
                 key,
-                if key == "hp" {
-                    self.visible.own_hp()
-                } else {
-                    value
-                },
+                if hp { self.visible.own_hp() } else { value },
                 // The owner's HP can change even when the displayed
                 // fraction is ignored at a public color boundary.
-                if key == "hp" { None } else { revision },
+                if hp { None } else { revision },
             )?;
         }
         if let Some(p) = self.actual {
-            fields.field("species", &p.species.name)?;
-            fields.field("hp", &(f64::from(p.hp) / f64::from(p.max_hp.get())))?;
-            fields.field("current_hp", &p.hp)?;
-            fields.field("max_hp", &p.max_hp.get())?;
-            fields.field(
+            fields.column(column::SPECIES, "species", &p.species.name)?;
+            fields.column(
+                column::HP,
+                "hp",
+                &(f64::from(p.hp) / f64::from(p.max_hp.get())),
+            )?;
+            fields.column(column::CURRENT_HP, "current_hp", &p.hp)?;
+            fields.column(column::MAX_HP, "max_hp", &p.max_hp.get())?;
+            fields.column(
+                column::STATS,
                 "stats",
                 &BattleStats {
                     atk: p.stats.atk,
@@ -569,18 +633,18 @@ impl OwnMon<'_> {
                     spe: p.stats.spe,
                 },
             )?;
-            fields.field("status", p.status.id())?;
-            fields.field("boosts", &BoostTable(p))?;
+            fields.column(column::STATUS, "status", p.status.id())?;
+            fields.column(column::BOOSTS, "boosts", &BoostTable(p))?;
             if packed {
-                fields.field("types", &Types(p))?;
+                fields.column(column::TYPES, "types", &Types(p))?;
             } else {
                 fields.field("types", &p.types().collect::<Vec<_>>())?;
             }
-            fields.field("active", &self.active)?;
-            fields.field("fainted", &(p.hp == 0))?;
-            fields.field("identity_uncertain", &false)?;
-            fields.field("times_attacked", &p.times_attacked)?;
-            fields.field("volatile_ids", p.volatile_ids())?;
+            fields.column(column::ACTIVE, "active", &self.active)?;
+            fields.column(column::FAINTED, "fainted", &(p.hp == 0))?;
+            fields.column(column::IDENTITY_UNCERTAIN, "identity_uncertain", &false)?;
+            fields.column(column::TIMES_ATTACKED, "times_attacked", &p.times_attacked)?;
+            fields.column(column::VOLATILE_IDS, "volatile_ids", p.volatile_ids())?;
             let moves = Moves {
                 battle: self.battle,
                 player: self.player,
@@ -588,21 +652,25 @@ impl OwnMon<'_> {
                 slots: &p.moves,
             };
             if packed && (1..=PACKED_MOVE_COLUMNS.len()).contains(&p.moves.len()) {
-                for (i, column) in PACKED_MOVE_COLUMNS[..p.moves.len()].iter().enumerate() {
+                for (i, name) in PACKED_MOVE_COLUMNS[..p.moves.len()].iter().enumerate() {
                     let row = moves.slot(i);
-                    fields.field(column, &(row.id, row.pp, row.maxpp, row.disabled))?;
+                    fields.column(
+                        column::MOVES_PACKED[i],
+                        name,
+                        &(row.id, row.pp, row.maxpp, row.disabled),
+                    )?;
                 }
             } else {
-                fields.field("moves", &moves)?;
+                fields.column(column::MOVES, "moves", &moves)?;
             }
-            fields.field("item", &p.item)?;
-            fields.field("ability", &p.ability)?;
+            fields.column(column::ITEM, "item", &p.item)?;
+            fields.column(column::ABILITY, "ability", &p.ability)?;
         } else {
-            fields.field("item", &self.original.item)?;
-            fields.field("ability", &self.original.ability)?;
-            fields.field("moves", &self.original.moves)?;
+            fields.column(column::ITEM, "item", &self.original.item)?;
+            fields.column(column::ABILITY, "ability", &self.original.ability)?;
+            fields.column(column::MOVES, "moves", &self.original.moves)?;
         }
-        fields.field("index", &self.slot)?;
+        fields.column(column::INDEX, "index", &self.slot)?;
         if self.include_set {
             if self.json {
                 fields.field(
@@ -615,7 +683,7 @@ impl OwnMon<'_> {
                 fields.field("set", self.set)?;
             }
         }
-        fields.field("selected", &self.selected)?;
+        fields.column(column::SELECTED, "selected", &self.selected)?;
         Ok(())
     }
 }
