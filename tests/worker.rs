@@ -153,3 +153,89 @@ fn independent_batches_preserve_order_and_defer_illegal_actions_to_serial_execut
     assert!(serial[7]["error"].is_string());
     assert_eq!(replay(&["--parallel-steps", "2"], requests), serial);
 }
+
+/// Reassemble streamed parts so a reply can be compared with an unstreamed one.
+fn assemble(lines: Vec<Value>) -> Vec<Value> {
+    let mut replies = Vec::new();
+    let mut parts: Vec<Option<Value>> = Vec::new();
+    for line in lines {
+        if let Some(part) = line.get("part") {
+            let start = part[0].as_u64().unwrap() as usize;
+            for (offset, entry) in part[1].as_array().unwrap().iter().enumerate() {
+                if parts.len() <= start + offset {
+                    parts.resize(start + offset + 1, None);
+                }
+                assert!(parts[start + offset].replace(entry.clone()).is_none());
+            }
+        } else if let Some(count) = line["result"].get("$battle_stream") {
+            assert_eq!(parts.len() as u64, count.as_u64().unwrap());
+            let entries: Vec<Value> = parts.drain(..).map(Option::unwrap).collect();
+            replies.push(json!({"id": line["id"], "result": entries}));
+        } else {
+            parts.clear();
+            replies.push(line);
+        }
+    }
+    replies
+}
+
+#[test]
+fn streamed_spin_pool_matches_sequential_binary_replies() {
+    let corpus: Value =
+        serde_json::from_str(include_str!("../benchmarks/verified-bss-corpus.json")).unwrap();
+    let teams = |i: usize| {
+        let (a, b) = if i.is_multiple_of(2) { (0, 1) } else { (1, 0) };
+        json!([corpus["teams"][a]["team"], corpus["teams"][b]["team"]])
+    };
+    let games = ["a", "b", "c", "d", "e"];
+    let step = |id: u64, actions: [u64; 2]| {
+        json!({"id":id,"op":"batch","requests":games.iter().map(|game| json!({
+            "op":"step","game":game,"actions":actions,
+        })).collect::<Vec<_>>()})
+    };
+    let mut new = games.iter().enumerate().map(|(i, game)| {
+        json!({"id":i,"op":"new","game":game,"teams":teams(i),"seed":[i,2,3,4],"training":true})
+    });
+    let requests = [
+        new.next().unwrap(),
+        new.next().unwrap(),
+        new.next().unwrap(),
+        new.next().unwrap(),
+        new.next().unwrap(),
+        step(10, [14, 15]),
+        step(11, [0, 1]),
+        step(12, [1, 0]),
+        // Not a legal action for any game, so the whole batch reports an error.
+        step(13, [99, 99]),
+        step(14, [0, 0]),
+    ];
+    let sequential = replay(&["--binary-delta-observations"], requests.clone());
+    let lines = replay(
+        &[
+            "--binary-delta-observations",
+            "--parallel-steps",
+            "3",
+            "--spin-us",
+            "50",
+            "--stream-steps",
+        ],
+        requests,
+    );
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line.get("part").is_some())
+            .count()
+            >= 3
+    );
+    let streamed = assemble(lines);
+    assert_eq!(streamed, sequential);
+    assert!(
+        sequential[..8]
+            .iter()
+            .all(|reply| reply.get("error").is_none())
+    );
+    assert!(sequential[8]["error"].is_string());
+    let entry = sequential[6]["result"][0].as_str().unwrap();
+    assert!(entry.starts_with("$battle_delta_v4:"));
+}

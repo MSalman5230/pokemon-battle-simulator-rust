@@ -194,3 +194,157 @@ fn revival_legal_actions_use_original_roster_slot_and_exclude_living_bench() {
             .any(|row| row["id"] == 8 && row["revive"] == false)
     );
 }
+
+/// A minimal reader for `battle-delta-v4`, independent of the encoder.
+struct BinaryReader<'a> {
+    text: &'a [u8],
+    at: usize,
+    strings: &'a mut Vec<String>,
+}
+
+impl BinaryReader<'_> {
+    fn uint(&mut self) -> u64 {
+        let mut value = 0;
+        loop {
+            let byte = self.text[self.at];
+            self.at += 1;
+            if byte < b']' {
+                return value * 32 + u64::from(byte - b'#');
+            }
+            value = value * 32 + u64::from(byte - b']');
+        }
+    }
+
+    fn definition(&mut self) -> String {
+        let header = self.uint() as usize;
+        if header.is_multiple_of(2) {
+            let text = &self.text[self.at..self.at + header / 2];
+            self.at += header / 2;
+            String::from_utf8(text.to_vec()).unwrap()
+        } else {
+            let units: Vec<u16> = (0..header / 2).map(|_| self.uint() as u16).collect();
+            String::from_utf16(&units).unwrap()
+        }
+    }
+
+    fn value(&mut self) -> Value {
+        let byte = self.text[self.at];
+        if byte < b'C' || (b']'..b'}').contains(&byte) {
+            return json!(self.uint());
+        }
+        self.at += 1;
+        match byte {
+            b'N' => Value::Null,
+            b'T' => json!(true),
+            b'F' => json!(false),
+            b'M' => json!(-(self.uint() as i64)),
+            b'D' => {
+                let high = self.uint();
+                let low = self.uint();
+                json!(f64::from_bits(high << 32 | low))
+            }
+            b'L' => serde_json::from_str(&self.definition()).unwrap(),
+            b'S' => {
+                let id = self.uint() as usize;
+                json!(self.strings[id])
+            }
+            b'[' => {
+                let mut items = Vec::new();
+                while self.text[self.at] != b'~' {
+                    items.push(self.value());
+                }
+                self.at += 1;
+                Value::Array(items)
+            }
+            b'O' => {
+                let mut items = serde_json::Map::new();
+                while self.text[self.at] != b'~' {
+                    let id = self.uint() as usize;
+                    let key = self.strings[id].clone();
+                    items.insert(key, self.value());
+                }
+                self.at += 1;
+                Value::Object(items)
+            }
+            other => panic!("unexpected tag {}", char::from(other)),
+        }
+    }
+}
+
+/// Decode a v4 game entry into the equivalent v2 or v3 JSON delta.
+fn binary_as_json(entry: &str, strings: &mut Vec<String>) -> Value {
+    let text = entry
+        .strip_prefix("$battle_delta_v4:")
+        .expect("binary prefix");
+    let mut reader = BinaryReader {
+        text: text.as_bytes(),
+        at: 0,
+        strings,
+    };
+    let key = reader.definition();
+    let sequence = reader.uint();
+    if sequence == 0 {
+        reader.strings.clear();
+    }
+    let mode = reader.text[reader.at];
+    reader.at += 1;
+    for _ in 0..reader.uint() {
+        let text = reader.definition();
+        reader.strings.push(text);
+    }
+    let Value::Array(body) = reader.value() else {
+        panic!("binary body must be an array");
+    };
+    assert_eq!(reader.at, text.len());
+    let mut delta = vec![json!(key), json!(sequence)];
+    delta.extend(body);
+    let tag = if mode == b'S' {
+        "$battle_delta_v3"
+    } else {
+        "$battle_delta_v2"
+    };
+    json!({ tag: delta })
+}
+
+#[test]
+fn binary_deltas_carry_the_same_values_as_packed_json() {
+    use pokemon_battle_simulator::adapter::ObservationDelta;
+    let mut game = game(true, 40);
+    let (mut packed, mut binary) = (ObservationDelta::default(), ObservationDelta::default());
+    let mut strings = Vec::new();
+    let mut steps = 0;
+    loop {
+        let result = game.result();
+        let mut json_bytes = Vec::new();
+        packed
+            .write_packed_json(&mut json_bytes, "game", &result)
+            .unwrap();
+        let mut binary_bytes = Vec::new();
+        binary
+            .write_binary(&mut binary_bytes, "game", &result)
+            .unwrap();
+        // Each entry is a JSON string that needs no escaping.
+        let entry: String = serde_json::from_slice(&binary_bytes).unwrap();
+        assert_eq!(binary_bytes.len(), entry.len() + 2);
+        // Compare text, which also checks exact float bits and key order.
+        // (Parsing floats with serde_json alone is not correctly rounded.)
+        let decoded = serde_json::to_string(&binary_as_json(&entry, &mut strings)).unwrap();
+        assert_eq!(decoded.as_bytes(), json_bytes.as_slice(), "step {steps}");
+        let views = to_value(&result).unwrap();
+        if views["ended"] == true || views["truncated"] == true {
+            break;
+        }
+        let actions = [0, 1].map(|side| {
+            let legal = views["views"][side]["legal"].as_array().unwrap();
+            (!legal.is_empty()).then(|| {
+                legal[(steps * 7 + side) % legal.len()]["id"]
+                    .as_u64()
+                    .unwrap() as usize
+            })
+        });
+        drop(result);
+        game.step(actions).unwrap();
+        steps += 1;
+    }
+    assert!(steps > 5, "the test battle should take several steps");
+}

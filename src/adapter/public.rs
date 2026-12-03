@@ -155,6 +155,20 @@ impl PublicMon {
         self.fields[0].as_ref().and_then(Value::as_str)
     }
 
+    /// Assign a present field only if its serialized value would change, so
+    /// the field keeps its revision and the encoder can reuse its bytes.
+    fn set(&mut self, name: &str, value: Value) {
+        let unchanged = match field_index(name) {
+            Some(index) => self.fields[index]
+                .as_ref()
+                .is_some_and(|old| same_scalar(old, &value)),
+            None => false,
+        };
+        if !unchanged {
+            self[name] = value;
+        }
+    }
+
     fn nickname(&self) -> Option<&str> {
         self.fields[21].as_ref().and_then(Value::as_str)
     }
@@ -357,9 +371,9 @@ fn hp(mon: &mut PublicMon, condition: &str, private_condition: Option<&str>) -> 
     }
     let (display, status) = condition.split_once(' ').unwrap_or((condition, ""));
     if display == "0" || status == "fnt" {
-        mon["hp"] = json!(0.0);
+        mon.set("hp", json!(0.0));
         mon.private_hp = None;
-        mon["fainted"] = json!(true);
+        mon.set("fainted", json!(true));
         return false;
     }
     // The reference leaves the previous public fraction intact at the color
@@ -383,11 +397,33 @@ fn hp(mon: &mut PublicMon, condition: &str, private_condition: Option<&str>) -> 
         mon.private_hp = None;
     }
     if let Some(hp) = shared {
-        mon["hp"] = json!(hp);
-        mon["fainted"] = json!(hp == 0.0);
+        mon.set("hp", json!(hp));
+        mon.set("fainted", json!(hp == 0.0));
     }
-    mon["status"] = json!(status);
+    mon.set("status", json!(status));
     needs_split
+}
+
+/// Scalars that serialize identically. Numbers must have the same
+/// representation and bits. Arrays and objects are never treated as equal.
+fn same_scalar(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => {
+            if a.is_f64() || b.is_f64() {
+                a.is_f64()
+                    && b.is_f64()
+                    && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+            } else if a.is_u64() || b.is_u64() {
+                a.is_u64() && b.is_u64() && a.as_u64() == b.as_u64()
+            } else {
+                a.as_i64() == b.as_i64()
+            }
+        }
+        _ => false,
+    }
 }
 
 fn inc(value: &mut Value) {
@@ -684,13 +720,17 @@ impl PublicState {
                     );
                     let mega = self.mega[side];
                     let mon = self.mon_mut(key);
-                    let moves = mon["moves"].as_array_mut().unwrap();
+                    // Only open the list for writing when a move is revealed.
                     if (!reveal_from
                         || parts.contains(&"[from]move: Sleep Talk")
                         || parts.contains(&"[from] move: Sleep Talk"))
-                        && !moves.iter().any(|m| m == &move_id)
+                        && !mon["moves"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|m| m == &move_id)
                     {
-                        moves.push(json!(move_id));
+                        mon["moves"].as_array_mut().unwrap().push(json!(move_id));
                     }
                     if !reveal_from {
                         mon["moves_this_stint"]
@@ -703,7 +743,7 @@ impl PublicState {
                             mon["first_native_move"] = json!({"turn":turn, "without_mega":!mega});
                         }
                     }
-                    mon["last_move"] = json!(move_id);
+                    mon.set("last_move", json!(move_id));
                     let species = mon["species"].clone();
                     if !reveal_from && let Some(stint) = &mut self.stints[side] {
                         stint.moves.push(move_id.clone());
