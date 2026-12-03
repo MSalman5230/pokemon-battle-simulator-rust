@@ -14,6 +14,9 @@ export class DeltaDecoder {
     }
 
     #expand(value) {
+        if (typeof value === 'string') {
+            return value.startsWith(binaryPrefix) ? this.#expandBinary(value) : value;
+        }
         if (value?.$battle_closed !== undefined) {
             this.#games.delete(value.$battle_closed);
             return true;
@@ -21,12 +24,89 @@ export class DeltaDecoder {
         const shared = !!value?.$battle_delta_v3;
         const delta = value?.$battle_delta_v3 ?? value?.$battle_delta_v2 ?? value?.$battle_delta_v1;
         if (!delta) return value;
-        const [key, sequence, patches, [ended, truncated, winner], initialSets, initialRefs] = delta;
+        const [key, sequence, patches, status, initialSets, initialRefs] = delta;
+        const previous = this.#base(key, sequence);
+        return this.#apply(key, sequence, previous, patches, status, initialSets, initialRefs,
+            shared, shared || !!value.$battle_delta_v2, undefined);
+    }
+
+    #base(key, sequence) {
         const previous = sequence === 0 ? undefined : this.#games.get(key);
         if (sequence !== 0 && previous?.sequence !== sequence - 1) {
             throw new Error(`Missing observation base for game ${key} at sequence ${sequence}`);
         }
-        const packed = shared || !!value.$battle_delta_v2;
+        return previous;
+    }
+
+    // battle-delta-v4: the packed delta as a binary value stream in one string.
+    // Decoding writes changed columns straight into the per-slot buffers and
+    // then builds the same objects as the JSON decoder.
+    #expandBinary(text) {
+        source = text;
+        position = binaryPrefix.length;
+        const key = definition();
+        const sequence = uint();
+        const mode = source.charCodeAt(position++);
+        if (mode !== 0x53 && mode !== 0x50) throw new Error('Invalid binary observation mode');
+        const previous = this.#base(key, sequence);
+        const table = strings = previous?.strings ?? [];
+        const fieldIds = previous?.fieldIds ?? [];
+        for (let count = uint(); count > 0; --count) strings.push(definition());
+        const state = previous?.state ?? [[[], []], [[], []]];
+        expect(0x5b);
+        expect(0x5b);
+        const patches = [];
+        for (let view = 0; view < 2; ++view) {
+            expect(0x5b);
+            const fields = readFields(fieldIds);
+            const own = readRows(state[view][0], true);
+            const opponent = readRows(state[view][1], false);
+            const history = value();
+            expect(0x7e);
+            patches.push([fields, own, opponent, history]);
+        }
+        expect(0x7e);
+        const [ended, truncated, winner] = value();
+        const initialSets = source.charCodeAt(position) === 0x7e ? undefined : value();
+        const initialRefs = source.charCodeAt(position) === 0x7e ? undefined : value();
+        expect(0x7e);
+        if (position !== source.length) throw new Error('Trailing binary observation data');
+        const shared = mode === 0x53;
+        const refs = shared ? initialRefs ?? previous?.refs : undefined;
+        let p1, p2;
+        if (shared) {
+            const public1 = builtSlots(patches[0][2], previous?.views[0].opponent, state[0][1], false);
+            const public2 = builtSlots(patches[1][2], previous?.views[1].opponent, state[1][1], false);
+            const own1 = builtSharedOwn(patches[0][1], previous?.views[0].own, initialSets?.[0],
+                refs[0], public2, previous?.views[1].opponent, state[0][0], state[1][1]);
+            const own2 = builtSharedOwn(patches[1][1], previous?.views[1].own, initialSets?.[1],
+                refs[1], public1, previous?.views[0].opponent, state[1][0], state[0][1]);
+            p1 = binaryView(patches[0], previous?.views[0], own1, public1);
+            p2 = binaryView(patches[1], previous?.views[1], own2, public2);
+        } else {
+            for (let view = 0; view < 2; ++view) {
+                const own = builtSlots(patches[view][1], previous?.views[view].own, state[view][0], true,
+                    initialSets?.[view]);
+                const opponent = builtSlots(patches[view][2], previous?.views[view].opponent,
+                    state[view][1], false);
+                const built = binaryView(patches[view], previous?.views[view], own, opponent);
+                if (view === 0) p1 = built;
+                else p2 = built;
+            }
+        }
+        const views = [p1, p2];
+        this.#games.set(key, {sequence, views, refs, state, strings: table, fieldIds});
+        return {
+            views, ended, truncated, winner,
+            training: {critic_views: [
+                packedView(p1, empty, p1.own, p2.own, p1.history),
+                packedView(p2, empty, p2.own, p1.own, p2.history),
+            ]},
+        };
+    }
+
+    #apply(key, sequence, previous, patches, [ended, truncated, winner], initialSets, initialRefs,
+        shared, packed, table, shapes) {
         const refs = shared ? initialRefs ?? previous?.refs : undefined;
         const state = previous?.state ?? [[[], []], [[], []]];
         let p1, p2;
@@ -44,7 +124,7 @@ export class DeltaDecoder {
             p2 = expandView(patches[1], previous?.views[1], initialSets?.[1], packed, state[1]);
         }
         const views = [p1, p2];
-        this.#games.set(key, {sequence, views, refs, state});
+        this.#games.set(key, {sequence, views, refs, state, strings: table, shapes});
         const critic = (view, opponent) => packed
             ? packedView(view, empty, view.own, opponent, view.history)
             : {...view, opponent};
@@ -53,6 +133,230 @@ export class DeltaDecoder {
             training: {critic_views: [critic(p1, p2.own), critic(p2, p1.own)]},
         };
     }
+}
+
+// Binary value reader. Keep in sync with src/adapter/wire/binary.rs.
+const binaryPrefix = '$battle_delta_v4:';
+let source = '';
+let position = 0;
+let strings = [];
+const bits = new DataView(new ArrayBuffer(8));
+function uint() {
+    let code = source.charCodeAt(position++);
+    if (code < 0x43) return code - 0x23;
+    let result = code - 0x5d;
+    while ((code = source.charCodeAt(position++)) >= 0x5d) result = result * 32 + (code - 0x5d);
+    return result * 32 + (code - 0x23);
+}
+
+function definition() {
+    const header = uint();
+    const length = Math.floor(header / 2);
+    if (header % 2 === 0) {
+        const text = source.slice(position, position + length);
+        position += length;
+        return text;
+    }
+    let text = '';
+    for (let i = 0; i < length; ++i) text += String.fromCharCode(uint());
+    return text;
+}
+
+function value() {
+    const code = source.charCodeAt(position);
+    if (code < 0x43 || code >= 0x5d && code < 0x7d) return uint();
+    ++position;
+    switch (code) {
+    case 0x53: return strings[uint()];
+    case 0x5b: {
+        const array = [];
+        while (source.charCodeAt(position) !== 0x7e) array.push(value());
+        ++position;
+        return array;
+    }
+    case 0x4f: {
+        const object = {};
+        while (source.charCodeAt(position) !== 0x7e) {
+            const key = strings[uint()];
+            if (key === '__proto__') {
+                Object.defineProperty(object, key,
+                    {value: value(), enumerable: true, writable: true, configurable: true});
+            } else {
+                object[key] = value();
+            }
+        }
+        ++position;
+        return object;
+    }
+    case 0x4e: return null;
+    case 0x54: return true;
+    case 0x46: return false;
+    case 0x4d: return -uint();
+    case 0x44: {
+        bits.setUint32(0, uint());
+        bits.setUint32(4, uint());
+        return bits.getFloat64(0);
+    }
+    case 0x4c: return Number(definition());
+    }
+    throw new Error('Invalid binary observation value');
+}
+
+function expect(code) {
+    if (source.charCodeAt(position++) !== code) throw new Error('Invalid binary observation structure');
+}
+
+// Packed view field IDs. Unknown names are read and ignored, like the
+// packed JSON decoder, which only copies these fields into a view.
+const viewFields = ['format', 'turn', 'side', 'phase', 'legal', 'weather', 'terrain', 'pseudo',
+    'weather_since', 'terrain_since', 'conditions', 'mega', 'faints', 'ended', 'truncated'];
+const viewField = new Map(viewFields.map((name, i) => [name, i]));
+const LEGAL = 4;
+
+function readFields(fieldIds) {
+    expect(0x4f);
+    const fields = new Array(viewFields.length);
+    while (source.charCodeAt(position) !== 0x7e) {
+        const id = uint();
+        let field = fieldIds[id];
+        if (field === undefined) field = fieldIds[id] = viewField.get(strings[id]) ?? -1;
+        if (field === LEGAL) fields[LEGAL] = readLegal();
+        else if (field >= 0) fields[field] = value();
+        else value();
+    }
+    ++position;
+    return fields;
+}
+
+function readLegal() {
+    if (source.charCodeAt(position) !== 0x5b) {
+        const rows = value();
+        return rows === 1 ? preview ??= previewLegal() : rows;
+    }
+    ++position;
+    const rows = [];
+    while (source.charCodeAt(position) !== 0x7e) {
+        expect(0x5b);
+        const id = value(), slot = value(), name = value(), extra = value();
+        let revive;
+        if (source.charCodeAt(position) !== 0x7e) revive = value();
+        while (source.charCodeAt(position) !== 0x7e) value();
+        ++position;
+        rows.push(revive === undefined
+            ? {id, kind: 'move', slot, move: name, mega: extra,
+                choice: (extra ? megaChoices : moveChoices)[slot] ?? `move ${slot + 1}${extra ? ' mega' : ''}`}
+            : {id, kind: 'switch', slot, species: name, party_slot: extra, revive,
+                choice: switchChoices[extra] ?? `switch ${extra + 1}`});
+    }
+    ++position;
+    return rows;
+}
+
+// Returns [slot, mask, changed, ...] after storing each changed column.
+function readRows(buffers, own) {
+    expect(0x5b);
+    const rows = [];
+    while (source.charCodeAt(position) !== 0x7e) {
+        const slot = uint();
+        expect(0x5b);
+        const mask = uint();
+        const changed = uint();
+        const values = buffers[slot] ??= new Array(columns.length);
+        for (let remaining = changed; remaining !== 0;) {
+            const bit = remaining & -remaining;
+            const column = 31 - Math.clz32(bit);
+            values[column] = own ? ownColumn(column, value()) : value();
+            remaining ^= bit;
+        }
+        expect(0x7e);
+        rows.push(slot, mask, changed);
+    }
+    ++position;
+    return rows;
+}
+
+function ownColumn(column, value) {
+    if (column >= 29 || (column === 5 && typeof value?.[0] === 'string')) {
+        const [id, pp, maxpp, disabled] = value;
+        return {id, pp, maxpp, disabled};
+    }
+    if (column === 5 && Array.isArray(value?.[0])) {
+        return value.map(([id, pp, maxpp, disabled]) => ({id, pp, maxpp, disabled}));
+    }
+    return value;
+}
+
+function builtSlots(rows, previous, buffers, own, initialSets) {
+    if (rows.length === 0 && previous) return previous;
+    const current = previous?.slice() ?? [];
+    for (let i = 0; i < rows.length; i += 3) {
+        const index = rows[i];
+        const set = own ? (initialSets ? initialSets[index] : previous[index].set) : undefined;
+        current[index] = buildMon(buffers[index], rows[i + 1], rows[i + 2], own, set, undefined, 0);
+    }
+    return current;
+}
+
+function builtSharedOwn(rows, previous, sets, refs, publicSlots, previousPublic, buffers, publicState) {
+    let slots = previous ?? new Array(refs.length);
+    let row = 0;
+    for (let i = 0; i < refs.length; ++i) {
+        const ref = refs[i];
+        const base = ref === null ? undefined : publicSlots[ref];
+        const values = buffers[i] ??= new Array(columns.length);
+        let mask = values[33], changed = 0, found = false;
+        if (rows[row] === i) {
+            mask = rows[row + 1];
+            changed = rows[row + 2];
+            found = true;
+            row += 3;
+        }
+        if (!found && (ref === null || base === previousPublic?.[ref])) continue;
+        if (slots === previous) slots = previous.slice();
+        slots[i] = buildMon(values, mask, changed, true, sets ? sets[i] : previous[i].set, base,
+            ref === null ? 0 : publicState[ref][33]);
+    }
+    return slots;
+}
+
+function binaryView([fields, , , history], previous, own, opponent) {
+    const base = previous ?? viewObject(fields);
+    const past = previous?.history ?? [];
+    let current = past;
+    if (history) {
+        current = past.slice(history[0]);
+        for (let i = 1; i < history.length; i++) {
+            const event = history[i];
+            current.push(Array.isArray(event) ? {
+                turn: event[0], side: event[1], move: event[2], actor: event[3], species: event[4], order: event[5],
+            } : event);
+        }
+    }
+    return {
+        format: fields[0] ?? base.format,
+        turn: fields[1] ?? base.turn,
+        side: fields[2] ?? base.side,
+        phase: fields[3] ?? base.phase,
+        own, opponent,
+        legal: fields[4] ?? base.legal,
+        weather: fields[5] ?? base.weather,
+        terrain: fields[6] ?? base.terrain,
+        pseudo: fields[7] ?? base.pseudo,
+        weather_since: fields[8] ?? base.weather_since,
+        terrain_since: fields[9] ?? base.terrain_since,
+        conditions: fields[10] ?? base.conditions,
+        mega: fields[11] ?? base.mega,
+        history: current,
+        faints: fields[12] ?? base.faints,
+        ended: fields[13] ?? base.ended,
+        truncated: fields[14] ?? base.truncated,
+    };
+}
+
+function viewObject(fields) {
+    const view = {};
+    for (let i = 0; i < viewFields.length; ++i) view[viewFields[i]] = fields[i];
+    return view;
 }
 
 // Column IDs form part of the v2 wire contract. Keep in sync with the
@@ -71,9 +375,8 @@ function unpackMon(row, values, own, set, base, baseMask) {
     // Each game/side/slot has a reusable column buffer. It is never exposed
     // in the materialized observation, which remains unchanged across replies.
     const mask = row ? row[0] : values[33];
-    let changed = row ? row[1] : 0;
-    const movesMask = 0xe0000020;
-    const refreshMoves = own && ((changed & movesMask) || ((values[33] ^ mask) & movesMask));
+    const changes = row ? row[1] : 0;
+    let changed = changes;
     for (let i = 2; changed !== 0; ++i) {
         const bit = changed & -changed;
         const column = 31 - Math.clz32(bit);
@@ -88,6 +391,13 @@ function unpackMon(row, values, own, set, base, baseMask) {
         }
         changed ^= bit;
     }
+    return buildMon(values, mask, changes, own, set, base, baseMask);
+}
+
+// Build a slot object after its changed columns have been stored.
+function buildMon(values, mask, changed, own, set, base, baseMask) {
+    const movesMask = 0xe0000020;
+    const refreshMoves = own && ((changed & movesMask) || ((values[33] ^ mask) & movesMask));
     if (refreshMoves) {
         if (Array.isArray(values[5])) {
             values[32] = values[5];

@@ -1,7 +1,10 @@
 """Decode compact or delta replies from pokemon-battle-worker."""
 
 import json
+import struct
 from itertools import permutations
+
+_BINARY_PREFIX = "$battle_delta_v4:"
 
 
 def _expand_opponent(mon):
@@ -101,6 +104,8 @@ class DeltaDecoder:
         return reply
 
     def _expand(self, value):
+        if isinstance(value, str) and value.startswith(_BINARY_PREFIX):
+            return self._expand_binary(value)
         if not isinstance(value, dict):
             return value
         if "$battle_closed" in value:
@@ -112,12 +117,36 @@ class DeltaDecoder:
                           "$battle_delta_v2" if packed else "$battle_delta_v1")
         if delta is None:
             return value
+        key, sequence = delta[:2]
+        return self._apply(delta, self._base(key, sequence), shared, packed, None)
+
+    def _base(self, key, sequence):
+        if sequence == 0:
+            return None
+        base = self._games.get(key)
+        if base is None or base[0] != sequence - 1:
+            raise ValueError(f"Missing observation base for game {key} at sequence {sequence}")
+        return base
+
+    def _expand_binary(self, text):
+        reader = _BinaryReader(text, len(_BINARY_PREFIX))
+        key = reader.definition()
+        sequence = reader.uint()
+        mode = reader.char()
+        if mode not in "SP":
+            raise ValueError("Invalid binary observation mode")
+        base = self._base(key, sequence)
+        strings = list(base[4]) if base else []
+        reader.strings = strings
+        for _ in range(reader.uint()):
+            strings.append(reader.definition())
+        body = reader.value()
+        if reader.position != len(text):
+            raise ValueError("Trailing binary observation data")
+        return self._apply([key, sequence, *body], base, mode == "S", True, strings)
+
+    def _apply(self, delta, base, shared, packed, strings):
         key, sequence, patches, (ended, truncated, winner), *seed = delta
-        base = None
-        if sequence != 0:
-            base = self._games.get(key)
-            if base is None or base[0] != sequence - 1:
-                raise ValueError(f"Missing observation base for game {key} at sequence {sequence}")
         sets = seed[0] if seed else (None, None)
         previous = base[1] if base else (None, None)
         refs = shadows = None
@@ -147,11 +176,87 @@ class DeltaDecoder:
                 for patch, view, original in zip(patches, previous, sets)
             ]
         views = [p1, p2]
-        self._games[key] = sequence, views, refs, shadows
+        self._games[key] = sequence, views, refs, shadows, strings
         return {
             "views": views, "ended": ended, "truncated": truncated, "winner": winner,
             "training": {"critic_views": [{**p1, "opponent": p2["own"]}, {**p2, "opponent": p1["own"]}]},
         }
+
+
+class _BinaryReader:
+    """Read a battle-delta-v4 value stream. See src/adapter/wire/binary.rs."""
+
+    def __init__(self, text, position):
+        self.text = text
+        self.position = position
+        self.strings = []
+
+    def char(self):
+        code = self.text[self.position]
+        self.position += 1
+        return code
+
+    def uint(self):
+        text = self.text
+        code = ord(text[self.position])
+        self.position += 1
+        if code < 0x43:
+            return code - 0x23
+        result = code - 0x5D
+        while True:
+            code = ord(text[self.position])
+            self.position += 1
+            if code < 0x5D:
+                return result * 32 + code - 0x23
+            result = result * 32 + code - 0x5D
+
+    def definition(self):
+        header = self.uint()
+        length = header // 2
+        if header % 2 == 0:
+            start = self.position
+            self.position += length
+            if self.position > len(self.text):
+                raise ValueError("Truncated binary observation string")
+            return self.text[start:self.position]
+        units = [self.uint() for _ in range(length)]
+        return struct.pack(f"<{length}H", *units).decode("utf-16-le", "surrogatepass")
+
+    def value(self):
+        code = ord(self.text[self.position])
+        if code < 0x43 or 0x5D <= code < 0x7D:
+            return self.uint()
+        self.position += 1
+        if code == 0x53:
+            return self.strings[self.uint()]
+        if code == 0x5B:
+            items = []
+            while self.text[self.position] != "~":
+                items.append(self.value())
+            self.position += 1
+            return items
+        if code == 0x4F:
+            items = {}
+            while self.text[self.position] != "~":
+                name = self.strings[self.uint()]
+                items[name] = self.value()
+            self.position += 1
+            return items
+        if code == 0x4E:
+            return None
+        if code == 0x54:
+            return True
+        if code == 0x46:
+            return False
+        if code == 0x4D:
+            return -self.uint()
+        if code == 0x44:
+            high = self.uint()
+            low = self.uint()
+            return struct.unpack(">d", struct.pack(">II", high, low))[0]
+        if code == 0x4C:
+            return json.loads(self.definition())
+        raise ValueError("Invalid binary observation value")
 
 
 def _patch_slots(changes, previous, own=False, initial_sets=None):

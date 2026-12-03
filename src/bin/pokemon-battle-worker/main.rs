@@ -1,5 +1,7 @@
 //! Experimental Poke-RL JSON-lines worker.
 
+mod spin;
+
 use pokemon_battle_simulator::{
     adapter::{ActionPlan, FORMAT, Game, ObservationDelta, lookahead, tactics},
     dex::DEX,
@@ -13,15 +15,23 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     env, fs,
-    io::{self, BufRead, Write},
+    io::{self, Write},
+    sync::Mutex,
+    time::Duration,
 };
 
 struct Worker {
     games: HashMap<String, Box<LiveGame>>,
     verified: Option<Value>,
     observations: Observations,
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<Pool>,
     stream_steps: bool,
+    spin: Duration,
+}
+
+enum Pool {
+    Rayon(rayon::ThreadPool),
+    Spin(spin::Pool),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +41,7 @@ enum Observations {
     Compact,
     Delta,
     PackedDelta,
+    BinaryDelta,
 }
 
 struct LiveGame {
@@ -59,7 +70,7 @@ struct Step<'a> {
 
 impl Observations {
     fn delta(self) -> bool {
-        matches!(self, Self::Delta | Self::PackedDelta)
+        matches!(self, Self::Delta | Self::PackedDelta | Self::BinaryDelta)
     }
 }
 
@@ -70,6 +81,8 @@ impl Worker {
         let mut observations = Observations::Full;
         let mut pool = None;
         let mut stream_steps = false;
+        let mut threads = None;
+        let mut spin = None;
         while let Some(option) = args.next() {
             if option == "--compact-observations" && observations == Observations::Full {
                 observations = Observations::Compact;
@@ -78,20 +91,25 @@ impl Worker {
             } else if option == "--packed-delta-observations" && observations == Observations::Full
             {
                 observations = Observations::PackedDelta;
-            } else if option == "--parallel-steps" && pool.is_none() {
-                let count = args
-                    .next()
-                    .and_then(|s| s.into_string().ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|n| (1..=64).contains(n))
-                    .ok_or("--parallel-steps requires a thread count from 1 to 64")?;
-                pool = Some(
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(count)
-                        .use_current_thread()
-                        .build()
-                        .map_err(|e| e.to_string())?,
+            } else if option == "--binary-delta-observations" && observations == Observations::Full
+            {
+                observations = Observations::BinaryDelta;
+            } else if option == "--parallel-steps" && threads.is_none() {
+                threads = Some(
+                    args.next()
+                        .and_then(|s| s.into_string().ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (1..=64).contains(n))
+                        .ok_or("--parallel-steps requires a thread count from 1 to 64")?,
                 );
+            } else if option == "--spin-us" && spin.is_none() {
+                spin = Some(Duration::from_micros(
+                    args.next()
+                        .and_then(|s| s.into_string().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|n| *n <= 1_000_000)
+                        .ok_or("--spin-us requires microseconds from 0 to 1000000")?,
+                ));
             } else if option == "--stream-steps" && !stream_steps {
                 stream_steps = true;
             } else if option == "--verified-teams" && verified.is_none() {
@@ -117,13 +135,26 @@ impl Worker {
                 verified = Some(manifest);
             } else {
                 return Err(
-                    "usage: pokemon-battle-worker [--verified-teams FILE] [--compact-observations | --delta-observations | --packed-delta-observations] [--parallel-steps N [--stream-steps]]"
+                    "usage: pokemon-battle-worker [--verified-teams FILE] [--compact-observations | --delta-observations | --packed-delta-observations | --binary-delta-observations] [--parallel-steps N [--stream-steps] [--spin-us MICROSECONDS]]"
                         .into(),
                 );
             }
         }
-        if stream_steps && pool.is_none() {
+        if stream_steps && threads.is_none() {
             return Err("--stream-steps requires --parallel-steps".into());
+        }
+        if let Some(count) = threads {
+            pool = Some(if let Some(spin) = spin {
+                Pool::Spin(spin::Pool::new(count, spin).map_err(|e| e.to_string())?)
+            } else {
+                Pool::Rayon(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(count)
+                        .use_current_thread()
+                        .build()
+                        .map_err(|e| e.to_string())?,
+                )
+            });
         }
         Ok(Self {
             games: HashMap::new(),
@@ -131,6 +162,7 @@ impl Worker {
             observations,
             pool,
             stream_steps,
+            spin: spin.unwrap_or_default(),
         })
     }
 }
@@ -152,7 +184,9 @@ impl LiveGame {
         let result = self.game.result();
         self.plan = Some(result.action_plan());
         if let Some(delta) = &mut self.delta {
-            if mode == Observations::PackedDelta {
+            if mode == Observations::BinaryDelta {
+                delta.write_binary(out, key, &result)
+            } else if mode == Observations::PackedDelta {
                 delta.write_packed_json(out, key, &result)
             } else {
                 delta.write_json(out, key, &result)
@@ -217,6 +251,90 @@ impl Worker {
             })
             .collect();
         let mode = self.observations;
+        let pool = match pool {
+            Pool::Spin(pool) => {
+                let stream = self.stream_steps;
+                let flush_at = pool.threads();
+                let jobs: Vec<_> = jobs.into_iter().map(Mutex::new).collect();
+                let failed = std::sync::atomic::AtomicBool::new(false);
+                // Completed games waiting to be streamed, and the bytes written so far.
+                let ready = Mutex::new((Vec::<usize>::new(), 0usize, None::<String>));
+                pool.run(jobs.len(), &|index| {
+                    let mut job = jobs[index].lock().unwrap();
+                    let (key, actions, (_, live), error) = &mut *job;
+                    let mut reply = std::mem::take(&mut live.reply);
+                    reply.clear();
+                    *error = live
+                        .step(*actions)
+                        .and_then(|()| live.encode(&mut reply, key, mode))
+                        .err();
+                    live.reply = reply;
+                    if error.is_some() {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(job);
+                    if !stream {
+                        return;
+                    }
+                    // Send completed games in rounds. A client decodes each
+                    // round while the remaining games are being stepped.
+                    let mut state = ready.lock().unwrap();
+                    state.0.push(index);
+                    state.1 += 1;
+                    if state.0.len() < flush_at && state.1 < jobs.len() {
+                        return;
+                    }
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) || state.2.is_some() {
+                        state.0.clear();
+                        return;
+                    }
+                    let mut part = Vec::new();
+                    for &done in &state.0 {
+                        let job = jobs[done].lock().unwrap();
+                        part.extend_from_slice(b"{\"id\":");
+                        part.extend_from_slice(id.as_bytes());
+                        part.extend_from_slice(b",\"part\":[");
+                        part.extend_from_slice(done.to_string().as_bytes());
+                        part.extend_from_slice(b",[");
+                        part.extend_from_slice(&job.2.1.reply);
+                        part.extend_from_slice(b"]]}\n");
+                    }
+                    state.0.clear();
+                    let mut stdout = io::stdout().lock();
+                    if let Err(e) = stdout.write_all(&part).and_then(|()| stdout.flush()) {
+                        state.2 = Some(e.to_string());
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                let write_error = ready.into_inner().unwrap().2;
+                let mut first_error = None;
+                if !stream {
+                    out.push(b'[');
+                }
+                for (i, job) in jobs.into_iter().enumerate() {
+                    let (_, _, (key, live), error) = job.into_inner().unwrap();
+                    if !stream {
+                        if i != 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(&live.reply);
+                    }
+                    self.games.insert(key, live);
+                    if first_error.is_none() {
+                        first_error = error;
+                    }
+                }
+                if let Some(error) = first_error.or(write_error) {
+                    return Some(Err(error));
+                }
+                if stream {
+                    return Some(encode(out, json!({"$battle_stream":requests.len()})));
+                }
+                out.push(b']');
+                return Some(Ok(()));
+            }
+            Pool::Rayon(pool) => pool,
+        };
         let stream = self.stream_steps;
         let group_size = if stream {
             jobs.len().div_ceil(pool.current_num_threads())
@@ -484,7 +602,7 @@ fn validate(query: &Value, out: &mut Vec<u8>) -> Result<(), String> {
 
 fn main() -> io::Result<()> {
     let mut worker = Worker::new().map_err(io::Error::other)?;
-    let mut stdin = io::stdin().lock();
+    let mut stdin = spin::Requests::stdin(worker.spin);
     let mut stdout = io::stdout();
     let mut line = String::new();
     let mut out = Vec::new();

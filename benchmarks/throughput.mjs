@@ -32,6 +32,7 @@ function options(args) {
             'compact-observations': {type: 'boolean'},
             'delta-observations': {type: 'boolean'},
             'packed-delta-observations': {type: 'boolean'},
+            'binary-delta-observations': {type: 'boolean'},
             warmup: {type: 'string', default: '0'},
             ...Object.fromEntries(Object.entries(defaults).map(
                 ([name, value]) => [name, {type: 'string', default: String(value)}],
@@ -42,18 +43,22 @@ function options(args) {
         console.log('Usage: node benchmarks/throughput.mjs [--games 32] [--batch-size 16] ' +
             '[--max-turns 200] [--repeats 5] [--seed 1731] [--teams-file FILE] ' +
             '[--debug-parity | --diagnose-parity | --capture-replay FILE] [--trace-parity] ' +
-            '[--compact-observations | --delta-observations | --packed-delta-observations] [--warmup REPLAYS] [-- CANDIDATE [ARGS...]]');
+            '[--compact-observations | --delta-observations | --packed-delta-observations | ' +
+            '--binary-delta-observations] [--warmup REPLAYS] [-- CANDIDATE [ARGS...]]');
         return null;
     }
     assert(split < 0 || candidate.length, 'Pass a worker command after --');
     const diagnose = !!values['diagnose-parity'];
     const traceParity = !!values['trace-parity'];
     const compact = !!values['compact-observations'];
+    const binary = !!values['binary-delta-observations'];
     const packed = !!values['packed-delta-observations'];
-    const delta = !!values['delta-observations'] || packed;
-    assert(!(delta && compact), 'Choose only one observation encoding');
+    const delta = !!values['delta-observations'] || packed || binary;
+    assert(!(delta && compact) && [values['delta-observations'], packed, binary].filter(Boolean).length <= 1,
+        'Choose only one observation encoding');
     assert(!(delta || compact) || candidate.length, 'Observation decoding requires a candidate worker');
-    const encoding = packed ? 'battle-delta-v3' : delta ? 'battle-delta-v1' : compact ? compactEncoding : undefined;
+    const encoding = binary ? 'battle-delta-v4' : packed ? 'battle-delta-v3' : delta ? 'battle-delta-v1' :
+        compact ? compactEncoding : undefined;
     assert(!diagnose || (candidate.length && !values['capture-replay']), '--diagnose-parity requires a candidate worker');
     assert(!traceParity || (candidate.length && !diagnose && !values['capture-replay']),
         '--trace-parity requires a candidate worker and the batched replay');

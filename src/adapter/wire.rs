@@ -1,6 +1,7 @@
 //! Serialize borrowed viewpoints. In particular the critic does not need a
 //! deep copy of either player's JSON tree.
 
+mod binary;
 mod delta;
 pub use delta::ObservationDelta;
 

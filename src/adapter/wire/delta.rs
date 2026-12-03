@@ -1,10 +1,119 @@
 //! Lossless, per-game wire deltas. Legacy observations and deltas serialize
 //! the same field projections. Only the transmission of unchanged data differs.
 
-use super::*;
+use super::{
+    binary::{self, Interner},
+    *,
+};
 
 type Error = serde_json::Error;
 type Result<T = ()> = std::result::Result<T, Error>;
+
+/// Writes delta structure either as JSON text or as a binary value stream.
+/// Both codecs emit the same values in the same order.
+trait Codec {
+    const BINARY: bool;
+    fn value<T: Serialize + ?Sized>(&mut self, out: &mut Vec<u8>, value: &T) -> Result;
+    fn uint(&mut self, out: &mut Vec<u8>, value: usize);
+    fn comma(&mut self, out: &mut Vec<u8>);
+    fn open_array(&mut self, out: &mut Vec<u8>);
+    fn close_array(&mut self, out: &mut Vec<u8>);
+    fn open_object(&mut self, out: &mut Vec<u8>);
+    fn close_object(&mut self, out: &mut Vec<u8>);
+    fn key(&mut self, out: &mut Vec<u8>, name: &str) -> Result;
+    fn null(&mut self, out: &mut Vec<u8>);
+
+    fn separate(&mut self, out: &mut Vec<u8>, needs_comma: &mut bool) {
+        if *needs_comma {
+            self.comma(out);
+        }
+        *needs_comma = true;
+    }
+}
+
+struct Json;
+
+impl Codec for Json {
+    const BINARY: bool = false;
+    fn value<T: Serialize + ?Sized>(&mut self, out: &mut Vec<u8>, value: &T) -> Result {
+        serde_json::to_writer(out, value)
+    }
+    fn uint(&mut self, out: &mut Vec<u8>, value: usize) {
+        let mut buffer = itoa_buffer();
+        out.extend_from_slice(format_usize(&mut buffer, value));
+    }
+    fn comma(&mut self, out: &mut Vec<u8>) {
+        out.push(b',');
+    }
+    fn open_array(&mut self, out: &mut Vec<u8>) {
+        out.push(b'[');
+    }
+    fn close_array(&mut self, out: &mut Vec<u8>) {
+        out.push(b']');
+    }
+    fn open_object(&mut self, out: &mut Vec<u8>) {
+        out.push(b'{');
+    }
+    fn close_object(&mut self, out: &mut Vec<u8>) {
+        out.push(b'}');
+    }
+    fn key(&mut self, out: &mut Vec<u8>, name: &str) -> Result {
+        serde_json::to_writer(&mut *out, name)?;
+        out.push(b':');
+        Ok(())
+    }
+    fn null(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"null");
+    }
+}
+
+fn itoa_buffer() -> [u8; 20] {
+    [0; 20]
+}
+
+fn format_usize(buffer: &mut [u8; 20], mut value: usize) -> &[u8] {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buffer[start..];
+        }
+    }
+}
+
+struct Binary<'a>(&'a mut Interner);
+
+impl Codec for Binary<'_> {
+    const BINARY: bool = true;
+    fn value<T: Serialize + ?Sized>(&mut self, out: &mut Vec<u8>, value: &T) -> Result {
+        Ok(binary::write(out, self.0, value)?)
+    }
+    fn uint(&mut self, out: &mut Vec<u8>, value: usize) {
+        binary::uint(out, value as u64);
+    }
+    fn comma(&mut self, _out: &mut Vec<u8>) {}
+    fn open_array(&mut self, out: &mut Vec<u8>) {
+        out.push(b'[');
+    }
+    fn close_array(&mut self, out: &mut Vec<u8>) {
+        out.push(b'~');
+    }
+    fn open_object(&mut self, out: &mut Vec<u8>) {
+        out.push(b'O');
+    }
+    fn close_object(&mut self, out: &mut Vec<u8>) {
+        out.push(b'~');
+    }
+    fn key(&mut self, out: &mut Vec<u8>, name: &str) -> Result {
+        binary::uint(out, u64::from(self.0.id(name)));
+        Ok(())
+    }
+    fn null(&mut self, out: &mut Vec<u8>) {
+        out.push(b'N');
+    }
+}
 
 /// The last observations transmitted for a single game on one connection.
 /// Replace with the default after a discarded reply or a game reset.
@@ -15,6 +124,8 @@ pub struct ObservationDelta {
     scratch: Vec<u8>,
     mon_scratch: MonFields,
     shared_projection: Option<bool>,
+    strings: Interner,
+    body: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -37,7 +148,8 @@ impl ObservationDelta {
         game_key: &str,
         result: &GameResult<'_>,
     ) -> Result {
-        self.write(out, game_key, result, false)
+        self.reset_if_projection_changed(result);
+        self.write(out, game_key, result, false, &mut Json)
     }
 
     pub fn write_packed_json(
@@ -46,19 +158,44 @@ impl ObservationDelta {
         game_key: &str,
         result: &GameResult<'_>,
     ) -> Result {
-        self.write(out, game_key, result, true)
+        self.reset_if_projection_changed(result);
+        self.write(out, game_key, result, true, &mut Json)
     }
 
-    fn write(
+    /// Write a `battle-delta-v4` JSON string. It carries the same packed
+    /// delta as `write_packed_json`, with binary values and per-game strings.
+    pub fn write_binary(
         &mut self,
         out: &mut Vec<u8>,
         game_key: &str,
         result: &GameResult<'_>,
-        packed: bool,
     ) -> Result {
-        let game = result.game;
-        debug_assert!(game.training);
-        let shared = matches!(game.public, Projections::Shared(_));
+        self.reset_if_projection_changed(result);
+        if self.sequence == 0 {
+            self.strings = Interner::default();
+        }
+        let start = self.strings.len();
+        let mut strings = std::mem::take(&mut self.strings);
+        let mut body = std::mem::take(&mut self.body);
+        body.clear();
+        let sequence = self.sequence;
+        let shared = self.shared_projection == Some(true);
+        let written = self.write(&mut body, game_key, result, true, &mut Binary(&mut strings));
+        self.strings = strings;
+        written?;
+        out.extend_from_slice(b"\"$battle_delta_v4:");
+        binary::definition(out, game_key);
+        binary::uint(out, sequence as u64);
+        out.push(if shared { b'S' } else { b'P' });
+        self.strings.write_definitions(out, start);
+        out.extend_from_slice(&body);
+        out.push(b'"');
+        self.body = body;
+        Ok(())
+    }
+
+    fn reset_if_projection_changed(&mut self, result: &GameResult<'_>) {
+        let shared = matches!(result.game.public, Projections::Shared(_));
         if self
             .shared_projection
             .is_some_and(|was_shared| was_shared != shared)
@@ -68,21 +205,39 @@ impl ObservationDelta {
             *self = Self::default();
         }
         self.shared_projection = Some(shared);
+    }
+
+    fn write<C: Codec>(
+        &mut self,
+        out: &mut Vec<u8>,
+        game_key: &str,
+        result: &GameResult<'_>,
+        packed: bool,
+        codec: &mut C,
+    ) -> Result {
+        let game = result.game;
+        debug_assert!(game.training);
+        let shared = self.shared_projection == Some(true);
         let reuse_public = packed && shared;
-        out.extend_from_slice(if reuse_public {
-            b"{\"$battle_delta_v3\":["
-        } else if packed {
-            b"{\"$battle_delta_v2\":["
+        if C::BINARY {
+            codec.open_array(out);
         } else {
-            b"{\"$battle_delta_v1\":["
-        });
-        serde_json::to_writer(&mut *out, game_key)?;
-        out.push(b',');
-        serde_json::to_writer(&mut *out, &self.sequence)?;
-        out.extend_from_slice(b",[");
+            out.extend_from_slice(if reuse_public {
+                b"{\"$battle_delta_v3\":["
+            } else if packed {
+                b"{\"$battle_delta_v2\":["
+            } else {
+                b"{\"$battle_delta_v1\":["
+            });
+            serde_json::to_writer(&mut *out, game_key)?;
+            out.push(b',');
+            serde_json::to_writer(&mut *out, &self.sequence)?;
+            out.push(b',');
+        }
+        codec.open_array(out);
         for (i, player) in Player::ALL.into_iter().enumerate() {
             if i != 0 {
-                out.push(b',');
+                codec.comma(out);
             }
             self.views[i].write(
                 out,
@@ -96,11 +251,13 @@ impl ObservationDelta {
                     legal: &result.legal[i],
                     encoding: Encoding::Json,
                 },
+                codec,
             )?;
         }
-        out.extend_from_slice(b"],");
-        serde_json::to_writer(
-            &mut *out,
+        codec.close_array(out);
+        codec.comma(out);
+        codec.value(
+            out,
             &(
                 game.ended(),
                 game.truncated,
@@ -110,8 +267,8 @@ impl ObservationDelta {
         if self.sequence == 0 {
             // Original sets never change while a game is live. Send them once
             // with the snapshot and reuse them across subsequent own-slot updates.
-            out.push(b',');
-            serde_json::to_writer(&mut *out, game.teams.as_ref())?;
+            codec.comma(out);
+            codec.value(out, game.teams.as_ref())?;
             if reuse_public {
                 let refs = Player::ALL.map(|player| {
                     OwnRoster {
@@ -123,37 +280,46 @@ impl ObservationDelta {
                     .map(|mon| mon.public_slot)
                     .collect::<Vec<_>>()
                 });
-                out.push(b',');
-                serde_json::to_writer(&mut *out, &refs)?;
+                codec.comma(out);
+                codec.value(out, &refs)?;
             }
         }
-        out.extend_from_slice(b"]}");
+        if C::BINARY {
+            codec.close_array(out);
+        } else {
+            out.extend_from_slice(b"]}");
+        }
         self.sequence += 1;
         Ok(())
     }
 }
 
 impl ViewDelta {
-    fn write(
+    fn write<C: Codec>(
         &mut self,
         out: &mut Vec<u8>,
         scratch: &mut Vec<u8>,
         mut packed: Option<&mut MonFields>,
         reuse_public: bool,
         view: WireView<'_>,
+        codec: &mut C,
     ) -> Result {
-        out.extend_from_slice(b"[{");
+        codec.open_array(out);
+        codec.open_object(out);
         let mut fields = DeltaFields {
             out,
             scratch,
             previous: &mut self.fields,
             index: 0,
             comma: false,
+            codec: &mut *codec,
         };
         view.header(&mut fields)?;
         view.details(&mut fields, packed.is_some())?;
         view.tail(&mut fields)?;
-        out.extend_from_slice(b"},[");
+        codec.close_object(out);
+        codec.comma(out);
+        codec.open_array(out);
 
         let roster = OwnRoster {
             game: view.game,
@@ -171,13 +337,20 @@ impl ViewDelta {
                 *previous = BenchState::capture(&mon);
                 temp.clear();
                 mon.fields(
-                    &mut ReuseColumns(temp, &self.packed_own[mon.slot]),
+                    &mut ReuseColumns(temp, &self.packed_own[mon.slot], &mut *codec),
                     true,
                     reuse_public,
                 )?;
-                temp.emit(out, &mut comma, mon.slot, &mut self.packed_own[mon.slot])?;
+                temp.emit(
+                    out,
+                    &mut comma,
+                    mon.slot,
+                    &mut self.packed_own[mon.slot],
+                    codec,
+                );
                 continue;
             }
+            assert!(!C::BINARY, "binary observations are always packed");
             let previous = &mut self.own[mon.slot];
             if let Some(raw) = mon.cached_unselected() {
                 write_slot(out, &mut comma, mon.slot, previous, raw.get().as_bytes())?;
@@ -187,7 +360,9 @@ impl ViewDelta {
                 write_slot(out, &mut comma, mon.slot, previous, scratch)?;
             }
         }
-        out.extend_from_slice(b"],[");
+        codec.close_array(out);
+        codec.comma(out);
+        codec.open_array(out);
         let index = view.player.index();
         let public = view.game.public.view(view.player);
         let mut comma = false;
@@ -201,32 +376,33 @@ impl ViewDelta {
                     continue;
                 }
                 temp.clear();
-                let mut columns = ReuseColumns(temp, &self.packed_opp[slot]);
+                let mut columns = ReuseColumns(temp, &self.packed_opp[slot], &mut *codec);
                 for (key, value, revision) in mon.revisions() {
                     if key != "nickname" {
                         columns.visible_field(key, value, revision)?;
                     }
                 }
-                temp.emit(out, &mut comma, slot, &mut self.packed_opp[slot])?;
+                temp.emit(out, &mut comma, slot, &mut self.packed_opp[slot], codec);
                 self.opp_revisions[slot] = Some(mon.revision);
                 continue;
             }
             let raw = mon.encoded(|mon| to_raw_value(&OppMon(mon)).unwrap());
             write_slot(out, &mut comma, slot, previous, raw.get().as_bytes())?;
         }
-        out.extend_from_slice(b"],");
+        codec.close_array(out);
+        codec.comma(out);
         if public.history_count == self.history_count {
-            out.extend_from_slice(b"null");
+            codec.null(out);
         } else {
             let first = public.history_count - public.history.len();
             let drop = first
                 .saturating_sub(self.history_count - self.history_len)
                 .min(self.history_len);
             let skip = self.history_count.saturating_sub(first);
-            out.push(b'[');
-            serde_json::to_writer(&mut *out, &drop)?;
+            codec.open_array(out);
+            codec.uint(out, drop);
             for event in public.history.iter().skip(skip) {
-                out.push(b',');
+                codec.comma(out);
                 if packed.is_some()
                     && let HistoryEntry::Move {
                         turn,
@@ -237,8 +413,8 @@ impl ViewDelta {
                         order,
                     } = event
                 {
-                    serde_json::to_writer(
-                        &mut *out,
+                    codec.value(
+                        out,
                         &(
                             turn,
                             usize::from(*side != index),
@@ -249,14 +425,14 @@ impl ViewDelta {
                         ),
                     )?;
                 } else {
-                    serde_json::to_writer(&mut *out, &HistoryLine(event, index))?;
+                    codec.value(out, &HistoryLine(event, index))?;
                 }
             }
-            out.push(b']');
+            codec.close_array(out);
             self.history_count = public.history_count;
             self.history_len = public.history.len();
         }
-        out.push(b']');
+        codec.close_array(out);
         Ok(())
     }
 }
@@ -360,29 +536,29 @@ impl BenchState {
     }
 }
 
-struct DeltaFields<'a> {
+struct DeltaFields<'a, C> {
     out: &'a mut Vec<u8>,
     scratch: &'a mut Vec<u8>,
     previous: &'a mut Vec<Vec<u8>>,
     index: usize,
     comma: bool,
+    codec: &'a mut C,
 }
 
-impl ViewFields for DeltaFields<'_> {
+impl<C: Codec> ViewFields for DeltaFields<'_, C> {
     type Error = Error;
 
     fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result {
         self.scratch.clear();
-        serde_json::to_writer(&mut *self.scratch, value)?;
+        self.codec.value(self.scratch, value)?;
         if self.index == self.previous.len() {
             self.previous.push(Vec::new());
         }
         let previous = &mut self.previous[self.index];
         self.index += 1;
         if *previous != *self.scratch {
-            comma(self.out, &mut self.comma);
-            serde_json::to_writer(&mut *self.out, name)?;
-            self.out.push(b':');
+            self.codec.separate(self.out, &mut self.comma);
+            self.codec.key(self.out, name)?;
             self.out.extend_from_slice(self.scratch);
             std::mem::swap(previous, self.scratch);
         }
@@ -413,13 +589,13 @@ struct MonFields {
     versions: [usize; MON_FIELD_COUNT],
 }
 
-struct ReuseColumns<'a>(&'a mut MonFields, &'a MonFields);
+struct ReuseColumns<'a, C>(&'a mut MonFields, &'a MonFields, &'a mut C);
 
-impl ViewFields for ReuseColumns<'_> {
+impl<C: Codec> ViewFields for ReuseColumns<'_, C> {
     type Error = Error;
 
     fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result {
-        self.0.field(name, value)
+        self.0.field(name, value, self.2)
     }
 
     fn visible_field(
@@ -436,7 +612,7 @@ impl ViewFields for ReuseColumns<'_> {
             self.0.from_previous |= flag;
         } else {
             let start = self.0.bytes.len();
-            serde_json::to_writer(&mut self.0.bytes, value)?;
+            self.2.value(&mut self.0.bytes, value)?;
             self.0.offsets[column] = (start, self.0.bytes.len());
         }
         self.0.mask |= flag;
@@ -446,10 +622,13 @@ impl ViewFields for ReuseColumns<'_> {
     }
 }
 
-impl ViewFields for MonFields {
-    type Error = Error;
-
-    fn field(&mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Result {
+impl MonFields {
+    fn field<C: Codec>(
+        &mut self,
+        name: &str,
+        value: &(impl Serialize + ?Sized),
+        codec: &mut C,
+    ) -> Result {
         let column = public::field_index(name)
             .or_else(|| {
                 EXTRA_FIELDS
@@ -463,7 +642,7 @@ impl ViewFields for MonFields {
                 ))
             })?;
         let start = self.bytes.len();
-        serde_json::to_writer(&mut self.bytes, value)?;
+        codec.value(&mut self.bytes, value)?;
         self.offsets[column] = (start, self.bytes.len());
         self.mask |= 1 << column;
         Ok(())
@@ -483,13 +662,14 @@ impl MonFields {
         &self.bytes[start..end]
     }
 
-    fn emit(
+    fn emit<C: Codec>(
         &mut self,
         out: &mut Vec<u8>,
         pending: &mut bool,
         slot: usize,
         previous: &mut Self,
-    ) -> Result {
+        codec: &mut C,
+    ) {
         let mut changed = self.mask & !previous.mask;
         let mut old_columns = self.mask & previous.mask & !self.from_previous;
         while old_columns != 0 {
@@ -501,21 +681,22 @@ impl MonFields {
             }
         }
         if changed == 0 && self.mask == previous.mask {
-            return Ok(());
+            return;
         }
-        comma(out, pending);
-        serde_json::to_writer(&mut *out, &slot)?;
-        out.extend_from_slice(b",[");
-        serde_json::to_writer(&mut *out, &self.mask)?;
-        out.push(b',');
-        serde_json::to_writer(&mut *out, &changed)?;
+        codec.separate(out, pending);
+        codec.uint(out, slot);
+        codec.comma(out);
+        codec.open_array(out);
+        codec.uint(out, self.mask as usize);
+        codec.comma(out);
+        codec.uint(out, changed as usize);
         while changed != 0 {
             let column = changed.trailing_zeros() as usize;
             changed ^= 1 << column;
-            out.push(b',');
+            codec.comma(out);
             out.extend_from_slice(self.value(column));
         }
-        out.push(b']');
+        codec.close_array(out);
         // Reused bytes only need to be copied when saving a changed row. A
         // row with no changes retains its entire previous buffer.
         while self.from_previous != 0 {
@@ -526,7 +707,6 @@ impl MonFields {
             self.offsets[column] = (start, self.bytes.len());
         }
         std::mem::swap(self, previous);
-        Ok(())
     }
 }
 
