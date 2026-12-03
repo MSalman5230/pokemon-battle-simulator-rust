@@ -5,6 +5,7 @@ mod spin;
 use pokemon_battle_simulator::{
     adapter::{ActionPlan, FORMAT, Game, ObservationDelta, lookahead, tactics},
     dex::DEX,
+    hash::FastBuildHasher,
     rng::Seed,
     validation::TeamValidator,
 };
@@ -21,7 +22,7 @@ use std::{
 };
 
 struct Worker {
-    games: HashMap<String, Box<LiveGame>>,
+    games: HashMap<String, Box<LiveGame>, FastBuildHasher>,
     verified: Option<Value>,
     observations: Observations,
     pool: Option<Pool>,
@@ -157,7 +158,7 @@ impl Worker {
             });
         }
         Ok(Self {
-            games: HashMap::new(),
+            games: HashMap::default(),
             verified,
             observations,
             pool,

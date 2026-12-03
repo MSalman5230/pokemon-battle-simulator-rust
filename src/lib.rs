@@ -5,7 +5,7 @@ pub mod battle;
 pub mod choice;
 pub mod dex;
 pub mod generation;
-pub(crate) mod hash;
+pub mod hash;
 pub mod input;
 pub mod mechanics;
 pub mod order;
