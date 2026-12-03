@@ -1,0 +1,350 @@
+{
+  "workload": "poke-rl-bss-reg-mc-jsonl-v1",
+  "measured_at_utc": "2026-12-03T16:04:34.324Z",
+  "machine": {
+    "platform": "linux",
+    "arch": "x64",
+    "cpu": "Intel(R) Core(TM) i5-6300HQ CPU @ 2.30GHz",
+    "available_cpus": 4
+  },
+  "node": "v24.22.3",
+  "reference": {
+    "format": "gen9championsbssregmc",
+    "showdown_revision": "29f2d9969159fd23f8bb96e177a70072fe573b0e",
+    "showdown_integrity": "sha512-TrXfFPLPea5r5kOXV74g9WdyYfoTYVtDhnItEm+9FHsWtuPG5HYdpdxUFdBhGfptoDbosgZ8vGtnhjenaayXvw==",
+    "poke_rl_revision": "5fc4cb182277fc401b4aac83e841ebe4004f7946",
+    "poke_rl_dirty": true,
+    "worker_sha256": "39248ef7699d687850cfcf4469e357dcb2c2353c295599097876677d932677b5",
+    "lock_sha256": "549baebeed16b3aab43e8c871ecc2899f8e4a006e3db1c9c383b29baf2b10aed",
+    "teams_sha256": "d66e2e68b18aa64bfd72dc146591e205f70b932e8398d554fcfa45a092a2518c"
+  },
+  "settings": {
+    "games": 32,
+    "batch-size": 16,
+    "max-turns": 200,
+    "repeats": 21,
+    "seed": 1731,
+    "warmup": 30,
+    "training": true
+  },
+  "workload_sha256": "3cf9a772a7abaa763cc746d293289b352d5e6018d3ccd26fc82f7d7abab5d337",
+  "iterations_per_replay": 673,
+  "ended_per_replay": 32,
+  "truncated_per_replay": 0,
+  "verified_traces": 32,
+  "results": {
+    "showdown": {
+      "median_iterations_per_second": 351.21851391124693,
+      "median_games_per_second_including_truncations": 15.47185072221448,
+      "samples": [
+        {
+          "step_seconds": 1.9307644989999972,
+          "workload_seconds": 2.0900558270000182,
+          "iterations_per_second": 348.5665912899101,
+          "games_per_second_including_truncations": 15.31059581596512
+        },
+        {
+          "step_seconds": 1.9059488729999576,
+          "workload_seconds": 2.060800078999906,
+          "iterations_per_second": 353.10495970476904,
+          "games_per_second_including_truncations": 15.527949715301549
+        },
+        {
+          "step_seconds": 1.9070538440001255,
+          "workload_seconds": 2.0525126700000693,
+          "iterations_per_second": 352.9003662467937,
+          "games_per_second_including_truncations": 15.590646755909635
+        },
+        {
+          "step_seconds": 1.900502601999993,
+          "workload_seconds": 2.051167289000019,
+          "iterations_per_second": 354.11685271662805,
+          "games_per_second_including_truncations": 15.600872815985953
+        },
+        {
+          "step_seconds": 1.9340005599999568,
+          "workload_seconds": 2.0917570889999917,
+          "iterations_per_second": 347.98335322096034,
+          "games_per_second_including_truncations": 15.298143445182859
+        },
+        {
+          "step_seconds": 1.9199820850000107,
+          "workload_seconds": 2.068979092999958,
+          "iterations_per_second": 350.52410397881204,
+          "games_per_second_including_truncations": 15.466565180995111
+        },
+        {
+          "step_seconds": 1.9049673589999438,
+          "workload_seconds": 2.05396185899993,
+          "iterations_per_second": 353.28689324803275,
+          "games_per_second_including_truncations": 15.57964665204676
+        },
+        {
+          "step_seconds": 1.8918874309999665,
+          "workload_seconds": 2.047669477999982,
+          "iterations_per_second": 355.72941020295406,
+          "games_per_second_including_truncations": 15.627522089773654
+        },
+        {
+          "step_seconds": 1.9396158179999474,
+          "workload_seconds": 2.0852545309999115,
+          "iterations_per_second": 346.9759288176821,
+          "games_per_second_including_truncations": 15.34584844405326
+        },
+        {
+          "step_seconds": 1.9175161739999893,
+          "workload_seconds": 2.072598989999955,
+          "iterations_per_second": 350.97487527111923,
+          "games_per_second_including_truncations": 15.439552057294351
+        },
+        {
+          "step_seconds": 1.9031674930000444,
+          "workload_seconds": 2.051915128000095,
+          "iterations_per_second": 353.6210041813615,
+          "games_per_second_including_truncations": 15.595186936990366
+        },
+        {
+          "step_seconds": 1.9400059909999983,
+          "workload_seconds": 2.095273681000006,
+          "iterations_per_second": 346.90614519860037,
+          "games_per_second_including_truncations": 15.272467883397189
+        },
+        {
+          "step_seconds": 1.9016872450000228,
+          "workload_seconds": 2.052138202000031,
+          "iterations_per_second": 353.89625805687723,
+          "games_per_second_including_truncations": 15.593491690185648
+        },
+        {
+          "step_seconds": 1.932994263000015,
+          "workload_seconds": 2.0871835229999705,
+          "iterations_per_second": 348.1645097877845,
+          "games_per_second_including_truncations": 15.331665686017612
+        },
+        {
+          "step_seconds": 1.9166148709999689,
+          "workload_seconds": 2.0693376079999433,
+          "iterations_per_second": 351.13992392685077,
+          "games_per_second_including_truncations": 15.463885581690388
+        },
+        {
+          "step_seconds": 1.9008394109999498,
+          "workload_seconds": 2.0487603329999837,
+          "iterations_per_second": 354.0541068884739,
+          "games_per_second_including_truncations": 15.619201272382432
+        },
+        {
+          "step_seconds": 1.9342800240000069,
+          "workload_seconds": 2.094242258000042,
+          "iterations_per_second": 347.93307672601884,
+          "games_per_second_including_truncations": 15.279989637187121
+        },
+        {
+          "step_seconds": 1.928712523999915,
+          "workload_seconds": 2.081648481999917,
+          "iterations_per_second": 348.9374344934931,
+          "games_per_second_including_truncations": 15.37243212612747
+        },
+        {
+          "step_seconds": 1.916186002000075,
+          "workload_seconds": 2.0682722820001365,
+          "iterations_per_second": 351.21851391124693,
+          "games_per_second_including_truncations": 15.47185072221448
+        },
+        {
+          "step_seconds": 1.9029170289999893,
+          "workload_seconds": 2.0563017010000477,
+          "iterations_per_second": 353.6675481608735,
+          "games_per_second_including_truncations": 15.561918751726626
+        },
+        {
+          "step_seconds": 1.9024697579999774,
+          "workload_seconds": 2.047152839999966,
+          "iterations_per_second": 353.7506954683523,
+          "games_per_second_including_truncations": 15.631465992544323
+        }
+      ]
+    },
+    "candidate": {
+      "median_iterations_per_second": 36501.3464822898,
+      "median_games_per_second_including_truncations": 827.325399697376,
+      "samples": [
+        {
+          "step_seconds": 0.01843767599988496,
+          "workload_seconds": 0.038537472999872986,
+          "iterations_per_second": 36501.3464822898,
+          "games_per_second_including_truncations": 830.360620690035
+        },
+        {
+          "step_seconds": 0.02338966999994591,
+          "workload_seconds": 0.04428532200001064,
+          "iterations_per_second": 28773.385858011523,
+          "games_per_second_including_truncations": 722.5870458837877
+        },
+        {
+          "step_seconds": 0.01803210299993225,
+          "workload_seconds": 0.03785604099991906,
+          "iterations_per_second": 37322.32452324217,
+          "games_per_second_including_truncations": 845.3076221062953
+        },
+        {
+          "step_seconds": 0.017695355999996536,
+          "workload_seconds": 0.03706757599989942,
+          "iterations_per_second": 38032.57758703084,
+          "games_per_second_including_truncations": 863.2881740118866
+        },
+        {
+          "step_seconds": 0.01833158900012495,
+          "workload_seconds": 0.038245669000112684,
+          "iterations_per_second": 36712.58394432762,
+          "games_per_second_including_truncations": 836.6960452412459
+        },
+        {
+          "step_seconds": 0.017577610999971512,
+          "workload_seconds": 0.03661507800000254,
+          "iterations_per_second": 38287.34177819106,
+          "games_per_second_including_truncations": 873.9568983028735
+        },
+        {
+          "step_seconds": 0.01886523299998953,
+          "workload_seconds": 0.03867885599995498,
+          "iterations_per_second": 35674.08894448182,
+          "games_per_second_including_truncations": 827.325399697376
+        },
+        {
+          "step_seconds": 0.0205731149999192,
+          "workload_seconds": 0.03995650899992324,
+          "iterations_per_second": 32712.59602654451,
+          "games_per_second_including_truncations": 800.8707667644707
+        },
+        {
+          "step_seconds": 0.018349233000073583,
+          "workload_seconds": 0.03924339700005657,
+          "iterations_per_second": 36677.28236909419,
+          "games_per_second_including_truncations": 815.4238023776043
+        },
+        {
+          "step_seconds": 0.017266408000024967,
+          "workload_seconds": 0.036663740000105464,
+          "iterations_per_second": 38977.417885586096,
+          "games_per_second_including_truncations": 872.7969377894332
+        },
+        {
+          "step_seconds": 0.024477398999995785,
+          "workload_seconds": 0.045460801000037465,
+          "iterations_per_second": 27494.75138269862,
+          "games_per_second_including_truncations": 703.9031274432149
+        },
+        {
+          "step_seconds": 0.019505422000089312,
+          "workload_seconds": 0.03971747900007176,
+          "iterations_per_second": 34503.22684620299,
+          "games_per_second_including_truncations": 805.6906129400152
+        },
+        {
+          "step_seconds": 0.017891021000017646,
+          "workload_seconds": 0.03861885200005782,
+          "iterations_per_second": 37616.63462355425,
+          "games_per_second_including_truncations": 828.6108556502948
+        },
+        {
+          "step_seconds": 0.02111539499994251,
+          "workload_seconds": 0.04044946399993205,
+          "iterations_per_second": 31872.479771362665,
+          "games_per_second_including_truncations": 791.1106065596755
+        },
+        {
+          "step_seconds": 0.01879689500007953,
+          "workload_seconds": 0.03887997800008452,
+          "iterations_per_second": 35803.78567828104,
+          "games_per_second_including_truncations": 823.045733203101
+        },
+        {
+          "step_seconds": 0.017515811000048415,
+          "workload_seconds": 0.037001531999994765,
+          "iterations_per_second": 38422.4287415604,
+          "games_per_second_including_truncations": 864.829056267306
+        },
+        {
+          "step_seconds": 0.021329783000066528,
+          "workload_seconds": 0.04129275300000154,
+          "iterations_per_second": 31552.12596386475,
+          "games_per_second_including_truncations": 774.9543848529258
+        },
+        {
+          "step_seconds": 0.016981038000027183,
+          "workload_seconds": 0.03702350200001092,
+          "iterations_per_second": 39632.44178588627,
+          "games_per_second_including_truncations": 864.3158607738014
+        },
+        {
+          "step_seconds": 0.017670518999962952,
+          "workload_seconds": 0.03749701199999254,
+          "iterations_per_second": 38086.034711341024,
+          "games_per_second_including_truncations": 853.4013323516649
+        },
+        {
+          "step_seconds": 0.020544223999982934,
+          "workload_seconds": 0.03997100699995644,
+          "iterations_per_second": 32758.59920533183,
+          "games_per_second_including_truncations": 800.5802806027597
+        },
+        {
+          "step_seconds": 0.01903015699991374,
+          "workload_seconds": 0.03900612499992712,
+          "iterations_per_second": 35364.92105677586,
+          "games_per_second_including_truncations": 820.3839781588093
+        }
+      ]
+    }
+  },
+  "candidate_command": [
+    "env",
+    "LD_PRELOAD=/home/masood/t3/pokemon-battle-simulator-rust/.tools/perf50-alloc/usr/lib/x86_64-linux-gnu/libmimalloc.so.3.0",
+    "./.tools/perf100/worker-final",
+    "--binary-delta-observations",
+    "--parallel-steps",
+    "3",
+    "--spin-us",
+    "300",
+    "--stream-steps"
+  ],
+  "candidate_observations": "battle-delta-v4",
+  "speedup": 103.92774024296939,
+  "rust_commit": "d86592f",
+  "build": "scripts/build-bolt-worker.sh with Debian LLVM BOLT 22.1.8 (PGO trained on the separate 80-game seed-50221 replay, CPU-native, fat LTO), run with LD_PRELOAD of libmimalloc3 3.0.1+ds-2.1",
+  "repeat": {
+    "measured_at_utc": "2026-12-03T16:06:31.973Z",
+    "showdown_steps_per_second": 353.2551522187823,
+    "candidate_steps_per_second": 36688.18531393343,
+    "speedup": 103.85746699940911,
+    "verified_traces": 32
+  },
+  "wide_replay": {
+    "description": "Separate 160-game BSS replay with the same worker command. The parity run checked every decoded step reply and spectator trace against Showdown with one warmup and one sample. The steady-state run used six warmup replays and five samples without trace queries.",
+    "workload_sha256": "91d9f757968333caa6adbb1cce14e04772ead0f9a23e668e9a7c6832f911b76c",
+    "steps": 3108,
+    "verified_traces": 160,
+    "steady_state": {
+      "measured_at_utc": "2026-12-03T16:10:31.635Z",
+      "settings": {
+        "games": 160,
+        "batch-size": 16,
+        "max-turns": 200,
+        "repeats": 5,
+        "seed": 1731,
+        "warmup": 6,
+        "training": true
+      },
+      "showdown_steps_per_second": 359.5265151704353,
+      "candidate_steps_per_second": 39203.58398457529,
+      "speedup": 109.04226066884286
+    }
+  },
+  "python_parity": {
+    "description": "Python DeltaDecoder decoded all 124 replies of the default replay from both the packed and binary modes to values equal to Showdown, with identical int and float types between the two modes. Pure-Python decoding of the binary stream is slower than json.loads of packed JSON.",
+    "python": "3.13.5",
+    "packed_delta_steps_per_second": 8244,
+    "binary_delta_steps_per_second": 5789
+  }
+}

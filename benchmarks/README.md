@@ -253,6 +253,60 @@ encoding. A live prototype passed the same parity checks but reached
 56.39× with a native release build. It generated JSON first and then
 converted it to binary. It was not kept as a worker option.
 
+## Binary deltas and streamed steps
+
+```sh
+source scripts/env.sh
+worker="$(scripts/build-bolt-worker.sh /path/to/llvm-bolt /path/to/libbolt_rt_instr.a)"
+allocator="$PWD/.tools/mimalloc/usr/lib/x86_64-linux-gnu/libmimalloc.so.3.0"
+node benchmarks/throughput.mjs --warmup 30 --repeats 21 --trace-parity \
+  --binary-delta-observations -- env "LD_PRELOAD=$allocator" \
+  "$worker" --binary-delta-observations --parallel-steps 3 --spin-us 300 --stream-steps
+```
+
+`--binary-delta-observations` sends the same packed delta as
+`--packed-delta-observations`, encoded as one JSON string per game. The
+string starts with `$battle_delta_v4:` and holds a printable binary value
+stream with per-game string interning, described in
+[`binary.rs`](../src/adapter/wire/binary.rs). Node parses the whole reply as
+a few long strings instead of thousands of JSON tokens. The JavaScript and
+Python `DeltaDecoder`s accept it and rebuild the same observations. Floats
+keep their exact bits. A test decodes every reply of a battle back into the
+packed JSON text byte for byte. Pure-Python decoding is slower than
+`json.loads` (5,789 versus 8,244 steps/s), so Python clients should keep
+the packed mode unless they add a native decoder.
+
+`--spin-us` selects a step pool for `--parallel-steps`. After each reply,
+the request reader and the pool's workers poll for up to the given number of
+microseconds before blocking. This avoids waking parked threads on idle
+cores between batches, but uses CPU while it polls. With `--stream-steps`,
+the pool sends finished games in pairs as soon as they are encoded. The last
+games go out together with the completion marker. Leave a core for the
+client: on this four-core host, three step threads with streaming were
+fastest, and four spinning threads starved the Node client.
+
+Within each game, encoding reuses work from the previous reply: an own
+Pokémon's battle-state columns are compared as typed values and keep
+their sent bytes, an unchanged legal action list is not serialized again,
+and public fields keep their revision when an update stores the same value.
+The battle loop builds frequent log lines without the formatting machinery
+and skips pure ability and item checks that cannot apply. The native replay
+suites, including the 1,088-game corpus, still match.
+
+The [verified binary run](verified-binary-bss-result.json) at Rust commit
+`d86592f` measured 36,501.3 steps/s against Showdown's 351.2 (103.93×) over
+21 samples after 30 warmup replays. A repeat measured 36,688.2 against
+353.3 (103.86×). Both used the original workload hash and passed full
+decoded-reply and spectator-trace parity before timing. On a separate
+160-game BSS replay, every one of the 3,108 decoded step replies and 160
+traces matched, and a steady-state run measured 39,203.6 against 359.5
+(109.04×). The long warmup lets V8 finish optimizing the decoder, which
+reflects a training process that runs for hours. Development runs with
+earlier builds measured between 102.19× and 106.22×. This host also runs
+other interactive processes, so single samples vary by several
+milliseconds. The JavaScript client still decodes every observation inside
+the timed region.
+
 ## Parity and earlier runs
 
 Run `node benchmarks/throughput.mjs --help` for game count, batch size,
