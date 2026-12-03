@@ -155,6 +155,10 @@ impl PublicMon {
         self.fields[0].as_ref().and_then(Value::as_str)
     }
 
+    fn nickname(&self) -> Option<&str> {
+        self.fields[21].as_ref().and_then(Value::as_str)
+    }
+
     pub(super) fn is_fresh(&self) -> bool {
         self.fresh
     }
@@ -193,26 +197,29 @@ impl<'a> PublicLog<'a> {
             long: Vec::new(),
             len: 0,
         };
+        // Protocol lines are short, so a byte loop beats vectorized search
+        // setup here. An ASCII byte is always a UTF-8 boundary.
         let mut start = 0;
-        // memchr uses the best supported native implementation, including
-        // AVX2 on x86 when available. An ASCII byte is always a UTF-8 boundary.
-        let mut segments = memchr::memchr_iter(b'|', line.as_bytes())
-            .chain(std::iter::once(line.len()))
-            .scan(&mut start, |start, end| {
-                let part = &line[**start..end];
-                **start = end + 1;
-                Some(part)
-            });
-        for part in segments.by_ref().take(log.short.len()) {
-            log.short[log.len] = part;
-            log.len += 1;
+        for (index, &byte) in line.as_bytes().iter().enumerate() {
+            if byte == b'|' {
+                log.push(&line[start..index]);
+                start = index + 1;
+            }
         }
-        if let Some(part) = segments.next() {
-            log.long.extend_from_slice(&log.short);
-            log.long.push(part);
-            log.long.extend(segments);
-        }
+        log.push(&line[start..]);
         log
+    }
+
+    fn push(&mut self, part: &'a str) {
+        if self.len < self.short.len() {
+            self.short[self.len] = part;
+            self.len += 1;
+        } else {
+            if self.long.is_empty() {
+                self.long.extend_from_slice(&self.short);
+            }
+            self.long.push(part);
+        }
     }
 
     fn parts(&self) -> &[&'a str] {
@@ -599,7 +606,7 @@ impl PublicState {
         let nickname = nickname(ident);
         self.teams[side]
             .iter()
-            .position(|mon| mon["nickname"].as_str() == Some(nickname))
+            .position(|mon| mon.nickname() == Some(nickname))
             .or_else(|| {
                 (ident.as_bytes().get(2) != Some(&b':'))
                     .then_some(self.active[side])
@@ -995,6 +1002,31 @@ impl PublicState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod field_index_tests {
+    use super::*;
+
+    #[test]
+    fn length_dispatch_finds_every_field() {
+        for (index, name) in MON_FIELDS.iter().enumerate() {
+            assert_eq!(field_index(name), Some(index));
+        }
+        for name in ["", "h", "hpx", "nickname2", "Species", "base_specie"] {
+            assert_eq!(field_index(name), None);
+        }
+    }
+
+    #[test]
+    fn log_parts_match_split() {
+        let long = "|a|b|c|d|e|f|g|h|i|j|k|l|m|n|";
+        for line in ["", "|", "|move|p1a: unit0|Tackle|p2a: unit1", "plain", long] {
+            let log = PublicLog::new(line);
+            let expected: Vec<_> = line.split('|').collect();
+            assert_eq!(log.parts(), expected.as_slice(), "{line}");
+        }
     }
 }
 

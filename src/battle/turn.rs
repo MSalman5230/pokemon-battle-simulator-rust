@@ -2921,15 +2921,16 @@ impl Battle {
             if self.mon(pos).ability == "commander" {
                 self.update_commander(pos);
             }
-            if self.event_ability(pos) == "owntempo" && self.mon(pos).confusion > 0 {
+            // Check the cheap state first. `event_ability` only reads state.
+            if self.mon(pos).confusion > 0 && self.event_ability(pos) == "owntempo" {
                 self.add(format!("|-activate|{}|ability: Own Tempo", self.ident(pos)));
                 self.cure_confusion(pos);
             }
-            if self.event_ability(pos) == "limber" && self.mon(pos).status == Status::Paralysis {
+            if self.mon(pos).status == Status::Paralysis && self.event_ability(pos) == "limber" {
                 self.add(format!("|-activate|{}|ability: Limber", self.ident(pos)));
                 self.cure_status(pos, "[msg]");
             }
-            if self.event_ability(pos) == "waterbubble" && self.mon(pos).status == Status::Burn {
+            if self.mon(pos).status == Status::Burn && self.event_ability(pos) == "waterbubble" {
                 self.add(format!(
                     "|-activate|{}|ability: Water Bubble",
                     self.ident(pos)

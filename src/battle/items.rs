@@ -74,6 +74,27 @@ fn disliked_flavor(id: &str) -> Option<Stat> {
     })
 }
 
+/// Items that `on_update_item` can consume after its Berry Juice check.
+fn update_berry(id: &str, status: Status) -> bool {
+    matches!(
+        id,
+        "sitrusberry"
+            | "figyberry"
+            | "iapapaberry"
+            | "wikiberry"
+            | "aguavberry"
+            | "magoberry"
+            | "lansatberry"
+            | "starfberry"
+            | "lumberry"
+            | "chestoberry"
+            | "oranberry"
+            | "persimberry"
+            | "leppaberry"
+    ) || stat_berry(id).is_some()
+        || status_berry_matches(id, status)
+}
+
 fn status_berry_matches(id: &str, status: Status) -> bool {
     matches!(
         (id, status),
@@ -627,7 +648,9 @@ impl Battle {
             self.symbiosis_after_item(pos);
         }
         let mon = self.mon(pos);
-        if mon.hp == 0 || self.foe_unnerve(pos) {
+        // The berries below are the only items handled from here on. A
+        // holder of anything else cannot change state, so skip the checks.
+        if mon.hp == 0 || !update_berry(mon.effective_item(), mon.status) || self.foe_unnerve(pos) {
             return;
         }
         if mon.effective_item() == "sitrusberry"
